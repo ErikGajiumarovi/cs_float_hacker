@@ -226,7 +226,7 @@ pub struct PartialInputRequest {
 pub struct PartialAnalyzeRequest {
     #[serde(default)]
     pub stattrak: bool,
-    pub inputs: Vec<PartialInputRequest>,
+    pub inputs: Vec<Option<PartialInputRequest>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -269,8 +269,7 @@ pub struct PartialOutcomeAnalysis {
     pub skin_name: String,
     pub collection_name: String,
     pub known_inputs_from_collection: usize,
-    /// Until all ten slots are chosen, the exact odds are unknown. These are
-    /// the lower and upper bounds permitted by the already selected inputs.
+    /// Bounds across all eligible choices for the unselected slots.
     pub probability_min: f32,
     pub probability_max: f32,
     pub predicted_float_min: Float32Value,
@@ -293,6 +292,23 @@ struct ResolvedInput<'a> {
     inspect_link_supplied: bool,
 }
 
+fn resolve_input_skin<'a>(
+    catalog: &'a Catalog,
+    skin_id: &str,
+    stattrak: bool,
+) -> Result<&'a Skin, PlannerError> {
+    let skin = catalog
+        .skin(skin_id)
+        .ok_or_else(|| PlannerError::Validation(format!("unknown skin_id: {skin_id}")))?;
+    if stattrak && !skin.stattrak_supported {
+        return Err(PlannerError::Validation(format!(
+            "{} has no StatTrak variant in the catalog",
+            skin.name
+        )));
+    }
+    Ok(skin)
+}
+
 fn resolve_inputs<'a>(
     catalog: &'a Catalog,
     request: &[InputRequest],
@@ -301,15 +317,7 @@ fn resolve_inputs<'a>(
     request
         .iter()
         .map(|input| {
-            let skin = catalog.skin(&input.skin_id).ok_or_else(|| {
-                PlannerError::Validation(format!("unknown skin_id: {}", input.skin_id))
-            })?;
-            if stattrak && !skin.stattrak_supported {
-                return Err(PlannerError::Validation(format!(
-                    "{} has no StatTrak variant in the catalog",
-                    skin.name
-                )));
-            }
+            let skin = resolve_input_skin(catalog, &input.skin_id, stattrak)?;
             adjusted_float(input.float_value, skin)?;
             Ok(ResolvedInput {
                 skin,
@@ -320,90 +328,127 @@ fn resolve_inputs<'a>(
         .collect()
 }
 
-/// Previews only the information that is already implied by a partially filled
-/// 10-item normal contract. Unknown slots are deliberately modeled as the full
-/// adjusted-float interval [0, 1], so the displayed float range is possible,
-/// not a fabricated exact prediction.
-pub fn preview_partial_contract(
-    catalog: &Catalog,
-    request: PartialAnalyzeRequest,
-) -> Result<PartialAnalyzeResponse, PlannerError> {
-    if request.inputs.is_empty() || request.inputs.len() > 10 {
-        return Err(PlannerError::Validation(
-            "choose between 1 and 10 contract inputs for a preview".to_owned(),
-        ));
-    }
-    let mut resolved = Vec::new();
-    for input in &request.inputs {
-        let skin = catalog.skin(&input.skin_id).ok_or_else(|| {
-            PlannerError::Validation(format!("unknown skin_id: {}", input.skin_id))
-        })?;
-        if request.stattrak && !skin.stattrak_supported {
-            return Err(PlannerError::Validation(format!(
-                "{} has no StatTrak variant in the catalog", skin.name
-            )));
-        }
-        if let Some(value) = input.float_value {
-            adjusted_float(value, skin)?;
-        }
-        resolved.push((skin, input.float_value));
-    }
-    let input_rarity = resolved[0].0.rarity;
-    if resolved.iter().any(|(skin, _)| skin.rarity != input_rarity) {
-        return Err(PlannerError::Validation(
-            "all selected contract inputs must have the same rarity".to_owned(),
-        ));
-    }
-    let output_rarity = input_rarity.next().ok_or_else(|| {
-        PlannerError::Validation("this input rarity has no standard 10-item trade-up tier".to_owned())
-    })?;
-
-    let mut known_sum = 0.0_f32;
-    let mut floats_specified = 0_usize;
-    let mut collection_counts = BTreeMap::<String, usize>::new();
-    for (skin, float_value) in &resolved {
-        *collection_counts.entry(skin.collection_id.clone()).or_default() += 1;
-        if let Some(value) = float_value {
-            known_sum = f32_add(known_sum, adjusted_float(*value, skin)?);
-            floats_specified += 1;
-        }
-    }
-    let remaining_float_slots = 10 - floats_specified;
-    let min_average = f32_div(known_sum, 10.0);
-    let max_average = f32_div(f32_add(known_sum, remaining_float_slots as f32), 10.0);
-
-    let mut outcomes = BTreeMap::<String, (usize, &Skin)>::new();
+fn contract_outcomes<'a>(
+    catalog: &'a Catalog,
+    collection_counts: BTreeMap<&str, usize>,
+    output_rarity: Rarity,
+) -> Result<BTreeMap<&'a str, (usize, &'a Skin)>, PlannerError> {
+    let mut outcomes = BTreeMap::new();
     for (collection_id, count) in collection_counts {
-        let possible = catalog.outcomes_for_collection(&collection_id, output_rarity);
+        let possible = catalog.outcomes_for_collection(collection_id, output_rarity);
         if possible.is_empty() {
             return Err(PlannerError::Validation(format!(
-                "collection {collection_id} has no {:?} outcome for this trade-up", output_rarity
+                "collection {collection_id} has no {:?} outcome for this trade-up",
+                output_rarity
             )));
         }
         for skin in possible {
-            let entry = outcomes.entry(skin.id.clone()).or_insert((0, skin));
+            let entry = outcomes.entry(skin.id.as_str()).or_insert((0, skin));
             entry.0 += count;
         }
     }
+    Ok(outcomes)
+}
+
+fn outcome_probability(collection_inputs: usize, total_inputs: usize, outcomes: usize) -> f32 {
+    (collection_inputs as f32 / total_inputs as f32) / outcomes as f32
+}
+
+/// Previews the float and probability bounds for a partially filled 10-item
+/// contract. An unknown float spans the adjusted-float interval [0, 1].
+pub fn preview_partial_contract(
+    catalog: &Catalog,
+    mut request: PartialAnalyzeRequest,
+) -> Result<PartialAnalyzeResponse, PlannerError> {
+    const CONTRACT_SIZE: usize = 10;
+    if request.inputs.len() > CONTRACT_SIZE {
+        return Err(PlannerError::Validation(
+            "a preview accepts at most 10 contract slots".to_owned(),
+        ));
+    }
+    request.inputs.resize_with(CONTRACT_SIZE, || None);
+
+    let mut first_skin = None;
+    let mut min_sum = 0.0_f32;
+    let mut max_sum = 0.0_f32;
+    let mut floats_specified = 0;
+    let mut collection_counts = BTreeMap::<&str, usize>::new();
+    for input in &request.inputs {
+        let adjusted = if let Some(input) = input {
+            let skin = resolve_input_skin(catalog, &input.skin_id, request.stattrak)?;
+            let adjusted = input
+                .float_value
+                .map(|value| adjusted_float(value, skin))
+                .transpose()?;
+            if first_skin.get_or_insert(skin).rarity != skin.rarity {
+                return Err(PlannerError::Validation(
+                    "all selected contract inputs must have the same rarity".to_owned(),
+                ));
+            }
+            *collection_counts
+                .entry(skin.collection_id.as_str())
+                .or_default() += 1;
+            adjusted
+        } else {
+            None
+        };
+        floats_specified += usize::from(adjusted.is_some());
+        min_sum = f32_add(min_sum, adjusted.unwrap_or(0.0));
+        max_sum = f32_add(max_sum, adjusted.unwrap_or(1.0));
+    }
+    let Some(first_skin) = first_skin else {
+        return Err(PlannerError::Validation(
+            "choose at least one contract input for a preview".to_owned(),
+        ));
+    };
+    let input_rarity = first_skin.rarity;
+    let output_rarity = input_rarity.next().ok_or_else(|| {
+        PlannerError::Validation(
+            "this input rarity has no standard 10-item trade-up tier".to_owned(),
+        )
+    })?;
+
+    let selected_slots = collection_counts.values().sum::<usize>();
+    let remaining_skin_slots = CONTRACT_SIZE - selected_slots;
+    let min_average = f32_div(min_sum, CONTRACT_SIZE as f32);
+    let max_average = f32_div(max_sum, CONTRACT_SIZE as f32);
+    let single_collection = remaining_skin_slots > 0
+        && collection_counts.len() == 1
+        && !catalog.has_other_trade_up_collection(first_skin, output_rarity, request.stattrak);
+
+    let outcomes = contract_outcomes(catalog, collection_counts, output_rarity)?;
     Ok(PartialAnalyzeResponse {
         input_rarity,
-        selected_slots: resolved.len(),
+        selected_slots,
         floats_specified,
-        remaining_float_slots,
+        remaining_float_slots: CONTRACT_SIZE - floats_specified,
         outcomes: outcomes
             .into_values()
             .map(|(known_inputs_from_collection, skin)| {
                 let outcomes_in_collection = catalog
                     .outcomes_for_collection(&skin.collection_id, output_rarity)
                     .len();
-                let divisor = outcomes_in_collection as f32;
+                let max_collection_inputs = known_inputs_from_collection + remaining_skin_slots;
+                let min_collection_inputs = if single_collection {
+                    max_collection_inputs
+                } else {
+                    known_inputs_from_collection
+                };
                 PartialOutcomeAnalysis {
                     skin_id: skin.id.clone(),
                     skin_name: skin.name.clone(),
                     collection_name: skin.collection_name.clone(),
                     known_inputs_from_collection,
-                    probability_min: f32_div(known_inputs_from_collection as f32, 10.0 * divisor),
-                    probability_max: f32_div(1.0, divisor),
+                    probability_min: outcome_probability(
+                        min_collection_inputs,
+                        CONTRACT_SIZE,
+                        outcomes_in_collection,
+                    ),
+                    probability_max: outcome_probability(
+                        max_collection_inputs,
+                        CONTRACT_SIZE,
+                        outcomes_in_collection,
+                    ),
                     predicted_float_min: Float32Value::new(output_float(min_average, skin)),
                     predicted_float_max: Float32Value::new(output_float(max_average, skin)),
                 }
@@ -456,36 +501,24 @@ pub fn analyze_contract(
         .collect::<Result<_, _>>()?;
     let average = average_adjusted(adjusted.iter().copied(), inputs.len());
 
-    let mut collection_counts = BTreeMap::<String, usize>::new();
+    let mut collection_counts = BTreeMap::<&str, usize>::new();
     for input in &inputs {
         *collection_counts
-            .entry(input.skin.collection_id.clone())
+            .entry(input.skin.collection_id.as_str())
             .or_default() += 1;
     }
 
-    let mut outcomes = BTreeMap::<String, (usize, &Skin)>::new();
-    for (collection_id, count) in collection_counts {
-        let possible = catalog.outcomes_for_collection(&collection_id, output_rarity);
-        if possible.is_empty() {
-            return Err(PlannerError::Validation(format!(
-                "collection {collection_id} has no {:?} outcome for this trade-up",
-                output_rarity
-            )));
-        }
-        for skin in possible {
-            let entry = outcomes.entry(skin.id.clone()).or_insert((0, skin));
-            entry.0 += count;
-        }
-    }
-
-    let analyzed_outcomes = outcomes
+    let analyzed_outcomes = contract_outcomes(catalog, collection_counts, output_rarity)?
         .into_values()
         .map(|(inputs_from_collection, skin)| {
             let collection_outcome_count = catalog
                 .outcomes_for_collection(&skin.collection_id, output_rarity)
                 .len();
-            let probability = (inputs_from_collection as f32 / inputs.len() as f32)
-                / collection_outcome_count as f32;
+            let probability = outcome_probability(
+                inputs_from_collection,
+                inputs.len(),
+                collection_outcome_count,
+            );
             let predicted = output_float(average, skin);
             OutcomeAnalysis {
                 skin_id: skin.id.clone(),
@@ -1280,10 +1313,10 @@ mod tests {
             &catalog,
             PartialAnalyzeRequest {
                 stattrak: false,
-                inputs: vec![PartialInputRequest {
+                inputs: vec![Some(PartialInputRequest {
                     skin_id: "m4a1s-knight".to_owned(),
                     float_value: None,
-                }],
+                })],
             },
         )
         .unwrap();
@@ -1300,6 +1333,275 @@ mod tests {
         assert_eq!(dragon_lore.predicted_float_max.value, 0.7);
         assert_eq!(dragon_lore.probability_min, 0.1);
         assert_eq!(dragon_lore.probability_max, 1.0);
+    }
+
+    #[test]
+    fn partial_preview_tightens_odds_as_skins_are_selected_without_floats() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let knight = Some(PartialInputRequest {
+            skin_id: "m4a1s-knight".into(),
+            float_value: Some(0.001),
+        });
+        let cartel = Some(PartialInputRequest {
+            skin_id: "ak47-cartel".into(),
+            float_value: None,
+        });
+        let mut request = PartialAnalyzeRequest {
+            stattrak: false,
+            inputs: std::iter::repeat_n(knight, 6)
+                .chain(std::iter::repeat_n(cartel.clone(), 3))
+                .collect(),
+        };
+
+        let preview = preview_partial_contract(&catalog, request.clone()).unwrap();
+        assert_eq!(preview.selected_slots, 9);
+        assert_eq!(preview.floats_specified, 6);
+        assert_eq!(preview.remaining_float_slots, 4);
+        assert_eq!(preview.outcomes.len(), 3);
+        for outcome in &preview.outcomes {
+            let expected = match outcome.skin_id.as_str() {
+                "awp-dragon-lore" => (6, 0.60, 0.70),
+                "awp-mano-war" | "galil-chatterbox" => (3, 0.15, 0.20),
+                id => panic!("unexpected outcome {id}"),
+            };
+            assert_eq!(
+                (
+                    outcome.known_inputs_from_collection,
+                    outcome.probability_min,
+                    outcome.probability_max,
+                ),
+                expected
+            );
+        }
+
+        request.inputs.push(cartel);
+        let filled = preview_partial_contract(&catalog, request).unwrap();
+        assert_eq!(filled.selected_slots, 10);
+        assert_eq!(filled.floats_specified, 6);
+        assert_eq!(filled.remaining_float_slots, 4);
+        for (outcome, previous) in filled.outcomes.iter().zip(preview.outcomes) {
+            let expected = if outcome.skin_id == "awp-dragon-lore" {
+                0.60
+            } else {
+                0.20
+            };
+            assert_eq!(outcome.probability_min, expected);
+            assert_eq!(outcome.probability_max, expected);
+            assert_eq!(
+                outcome.predicted_float_min.bits,
+                previous.predicted_float_min.bits
+            );
+            assert_eq!(
+                outcome.predicted_float_max.bits,
+                previous.predicted_float_max.bits
+            );
+        }
+    }
+
+    #[test]
+    fn complete_preview_matches_exact_outcome_bits() {
+        let embedded = Catalog::load_embedded().unwrap();
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(&embedded.to_persisted_json().unwrap()).unwrap();
+        let mut third_chroma_outcome = embedded.skin("galil-chatterbox").unwrap().clone();
+        third_chroma_outcome.id = "third-chroma-outcome".into();
+        fixture["skins"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(third_chroma_outcome).unwrap());
+        let catalog = Catalog::from_persisted_json(&fixture.to_string()).unwrap();
+        let inputs: Vec<_> = (0..10)
+            .map(|slot| InputRequest {
+                skin_id: if slot == 5 {
+                    "m4a1s-knight"
+                } else {
+                    "ak47-cartel"
+                }
+                .into(),
+                float_value: 0.001 * (slot + 1) as f32,
+                inspect_link: None,
+            })
+            .collect();
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: false,
+                inputs: inputs
+                    .iter()
+                    .map(|input| {
+                        Some(PartialInputRequest {
+                            skin_id: input.skin_id.clone(),
+                            float_value: Some(input.float_value),
+                        })
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+        let exact = analyze_contract(
+            &catalog,
+            AnalyzeRequest {
+                contract_size: 10,
+                stattrak: false,
+                inputs,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(preview.floats_specified, 10);
+        assert_eq!(preview.remaining_float_slots, 0);
+        assert_eq!(exact.outcomes.len(), 4);
+        assert_eq!(preview.outcomes.len(), exact.outcomes.len());
+        for (partial, exact) in preview.outcomes.iter().zip(exact.outcomes) {
+            assert_eq!(partial.skin_id, exact.skin_id);
+            if exact.skin_id != "awp-dragon-lore" {
+                // Dividing the collection's 9/10 share by 3 rounds one ULP below 9/30.
+                assert_eq!(exact.probability.to_bits(), 0x3e99_9999);
+            }
+            assert_eq!(
+                partial.probability_min.to_bits(),
+                exact.probability.to_bits()
+            );
+            assert_eq!(
+                partial.probability_max.to_bits(),
+                exact.probability.to_bits()
+            );
+            assert_eq!(partial.predicted_float_min.bits, exact.predicted_float.bits);
+            assert_eq!(partial.predicted_float_max.bits, exact.predicted_float.bits);
+        }
+    }
+
+    #[test]
+    fn sparse_preview_maximum_matches_exact_slot_order() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let knight = "m4a1s-knight";
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: false,
+                inputs: std::iter::repeat_n(None, 7)
+                    .chain(std::iter::repeat_n(
+                        Some(PartialInputRequest {
+                            skin_id: knight.into(),
+                            float_value: Some(0.001),
+                        }),
+                        3,
+                    ))
+                    .collect(),
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.selected_slots, 3);
+        assert_eq!(preview.floats_specified, 3);
+        assert_eq!(preview.remaining_float_slots, 7);
+        assert_eq!(preview.outcomes[0].skin_id, "awp-dragon-lore");
+        assert_eq!(preview.outcomes[0].predicted_float_max.bits, 0x3efb_f489);
+
+        let exact = analyze_contract(
+            &catalog,
+            AnalyzeRequest {
+                contract_size: 10,
+                stattrak: false,
+                inputs: (0..10)
+                    .map(|slot| InputRequest {
+                        skin_id: knight.into(),
+                        float_value: if slot < 7 { 0.1 } else { 0.001 },
+                        inspect_link: None,
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            preview.outcomes[0].predicted_float_max.bits,
+            exact.outcomes[0].predicted_float.bits
+        );
+    }
+
+    #[test]
+    fn partial_preview_accepts_compact_and_nullable_json_slots() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let preview = |json| {
+            let request = serde_json::from_str(json).unwrap();
+            let response = preview_partial_contract(&catalog, request).unwrap();
+            serde_json::to_value(response).unwrap()
+        };
+
+        let compact = preview(r#"{"inputs":[{"skin_id":"m4a1s-knight","float_value":0.001}]}"#);
+        let padded = preview(
+            r#"{"inputs":[{"skin_id":"m4a1s-knight","float_value":0.001},null,null,null,null,null,null,null,null,null]}"#,
+        );
+        assert_eq!(compact, padded);
+
+        let sparse: PartialAnalyzeRequest = serde_json::from_str(
+            r#"{"inputs":[null,{"skin_id":"m4a1s-knight","float_value":0.001},null,{"skin_id":"ak47-cartel"}]}"#,
+        )
+        .unwrap();
+        assert!(sparse.inputs[0].is_none());
+        assert_eq!(sparse.inputs[1].as_ref().unwrap().float_value, Some(0.001));
+        assert!(sparse.inputs[2].is_none());
+        assert!(sparse.inputs[3].as_ref().unwrap().float_value.is_none());
+
+        assert!(serde_json::from_str::<PartialAnalyzeRequest>(r#"{"inputs":[17]}"#).is_err());
+    }
+
+    #[test]
+    fn partial_preview_rejects_invalid_requests() {
+        let catalog = Catalog::load_embedded().unwrap();
+        for (json, expected) in [
+            (r#"{"inputs":[]}"#, "at least one"),
+            (r#"{"inputs":[null,null]}"#, "at least one"),
+            (
+                r#"{"inputs":[{"skin_id":"m4a1s-knight"},null,null,null,null,null,null,null,null,null,null]}"#,
+                "at most 10",
+            ),
+            (r#"{"inputs":[{"skin_id":"missing"}]}"#, "unknown skin_id"),
+            (
+                r#"{"inputs":[null,{"skin_id":"m4a1s-knight","float_value":0.2}]}"#,
+                "outside",
+            ),
+            (
+                r#"{"inputs":[{"skin_id":"m4a1s-knight"},null,{"skin_id":"awp-dragon-lore"}]}"#,
+                "same rarity",
+            ),
+            (
+                r#"{"stattrak":true,"inputs":[{"skin_id":"m4a1s-knight"}]}"#,
+                "has no StatTrak",
+            ),
+            (
+                r#"{"inputs":[{"skin_id":"awp-dragon-lore"}]}"#,
+                "no standard 10-item trade-up tier",
+            ),
+        ] {
+            let request = serde_json::from_str(json).unwrap();
+            let error = preview_partial_contract(&catalog, request).unwrap_err();
+            assert!(
+                matches!(error, PlannerError::Validation(message) if message.contains(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn partial_preview_has_exact_odds_when_only_one_collection_is_eligible() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: true,
+                inputs: vec![Some(PartialInputRequest {
+                    skin_id: "ak47-cartel".into(),
+                    float_value: None,
+                })],
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.selected_slots, 1);
+        assert_eq!(preview.outcomes.len(), 2);
+        for outcome in preview.outcomes {
+            assert_eq!(outcome.known_inputs_from_collection, 1);
+            assert_eq!(outcome.probability_min, 0.5);
+            assert_eq!(outcome.probability_max, 0.5);
+        }
     }
 
     #[test]

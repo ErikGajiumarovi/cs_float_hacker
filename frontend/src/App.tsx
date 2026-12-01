@@ -99,7 +99,14 @@ type PartialSimulation = {
 }
 
 type OwnedInput = { skinId: string; floatValue: string }
-type TargetMode = 'exact' | 'range'
+type InventoryResult = {
+  inputs: OwnedInput[]
+  exact?: Simulation
+  partial?: PartialSimulation
+  error?: string
+}
+
+type TargetMode = 'exact' | 'maximum' | 'range'
 type AppMode = 'plan' | 'simulate'
 
 type DesktopSettings = {
@@ -115,6 +122,14 @@ const rarityLabel: Record<Rarity, string> = {
   classified: 'Classified',
   covert: 'Covert',
   extraordinary: 'Extraordinary',
+}
+
+const nextRarity: Partial<Record<Rarity, Rarity>> = {
+  consumer: 'industrial',
+  industrial: 'mil_spec',
+  mil_spec: 'restricted',
+  restricted: 'classified',
+  classified: 'covert',
 }
 
 function money(cents: number | null) {
@@ -198,13 +213,11 @@ export default function App() {
   const [priority, setPriority] = useState<'cheapest' | 'closest'>('cheapest')
   const [ownedInputs, setOwnedInputs] = useState<OwnedInput[]>([])
   const [plan, setPlan] = useState<Plan | null>(null)
-  const [simulation, setSimulation] = useState<Simulation | null>(null)
-  const [partialSimulation, setPartialSimulation] = useState<PartialSimulation | null>(null)
-  const [partialSimulationError, setPartialSimulationError] = useState<string | null>(null)
+  const [inventoryResult, setInventoryResult] = useState<InventoryResult | null>(null)
+  const [planError, setPlanError] = useState<string | null>(null)
   const [simulationInputs, setSimulationInputs] = useState<OwnedInput[]>(blankSimulationInputs)
   const [loading, setLoading] = useState(true)
   const [planning, setPlanning] = useState(false)
-  const [simulating, setSimulating] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [settings, setSettings] = useState<DesktopSettings | null>(null)
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdate | null>(null)
@@ -233,9 +246,14 @@ export default function App() {
     if (!catalog || !target) return []
     return catalog.skins.filter(skin => skin.collection_id === target.collection_id && skin.rarity === 'classified')
   }, [catalog, target])
-  const simulationSkinChoices = useMemo(() => catalog?.skins
-    .filter(skin => skin.rarity !== 'covert' && skin.rarity !== 'extraordinary')
-    .sort((left, right) => `${left.name} ${left.collection_name}`.localeCompare(`${right.name} ${right.collection_name}`)) ?? [], [catalog])
+  const simulationSkinChoices = useMemo(() => {
+    if (!catalog) return []
+    const collectionTiers = new Set(catalog.skins.map(skin => `${skin.collection_id}/${skin.rarity}`))
+    return catalog.skins.filter(skin => {
+      const outputTier = nextRarity[skin.rarity]
+      return outputTier && collectionTiers.has(`${skin.collection_id}/${outputTier}`)
+    }).sort((left, right) => `${left.name} ${left.collection_name}`.localeCompare(`${right.name} ${right.collection_name}`))
+  }, [catalog])
 
   const simulationRarity = useMemo(() => {
     const firstSkinId = simulationInputs.find(input => input.skinId)?.skinId
@@ -244,7 +262,13 @@ export default function App() {
   const filteredSimulationSkinChoices = useMemo(() => simulationRarity
     ? simulationSkinChoices.filter(skin => skin.rarity === simulationRarity)
     : simulationSkinChoices, [simulationRarity, simulationSkinChoices])
-  const simulationReady = simulationInputs.every(input => input.skinId && hasFiniteFloat(input.floatValue))
+  const filledSlots = simulationInputs.filter(input => input.skinId && hasFiniteFloat(input.floatValue)).length
+  const simulationReady = filledSlots === 10
+  const invalidSlot = simulationInputs.findIndex(input => input.skinId && input.floatValue.trim() && !hasFiniteFloat(input.floatValue))
+  const currentInventory = inventoryResult?.inputs === simulationInputs ? inventoryResult : null
+  const simulation = currentInventory?.exact
+  const partialSimulation = currentInventory?.partial
+  const simulationError = invalidSlot >= 0 ? `Предмет ${invalidSlot + 1}: введите конечное число в поле float.` : currentInventory?.error
 
   function addOwned() {
     if (!inputChoices[0]) return
@@ -261,23 +285,17 @@ export default function App() {
 
   function updateSimulationInput(index: number, patch: Partial<OwnedInput>) {
     setSimulationInputs(current => current.map((input, position) => position === index ? { ...input, ...patch } : input))
-    setSimulation(null)
   }
 
   function resetSimulation() {
     setSimulationInputs(blankSimulationInputs())
-    setSimulation(null)
-    setPartialSimulation(null)
-    setPartialSimulationError(null)
-    setError(null)
   }
 
   async function requestPlan(event: FormEvent) {
     event.preventDefault()
     if (!target) return
     setPlanning(true)
-    setError(null)
-    setSimulation(null)
+    setPlanError(null)
     const targetPayload = targetMode === 'range'
       ? { mode: 'range', min: Number(rangeMin), max: Number(rangeMax) }
       : { mode: targetMode, value: Number(targetValue) }
@@ -292,60 +310,38 @@ export default function App() {
       setPlan(await backend.plan<Plan>(payload))
     } catch (problem) {
       setPlan(null)
-      setError(errorMessage(problem, 'Не удалось рассчитать план'))
+      setPlanError(errorMessage(problem, 'Не удалось рассчитать план'))
     } finally {
       setPlanning(false)
     }
   }
 
-  async function simulate(inputs?: Array<{ skin_id: string; float_value: number }>) {
-    if (!inputs && simulationInputs.some(input => !input.skinId || !hasFiniteFloat(input.floatValue))) {
-      setError('Для симуляции заполните все 10 предметов и их float.')
-      return
-    }
-    const actualInputs = inputs ?? simulationInputs.map(input => ({ skin_id: input.skinId, float_value: Number(input.floatValue) }))
-    if (actualInputs.some(input => !input.skin_id || !Number.isFinite(input.float_value))) {
-      setError('Для симуляции заполните все 10 предметов и их float.')
-      return
-    }
-    setSimulating(true)
-    setError(null)
-    try {
-      setSimulation(await backend.analyze<Simulation>({ contract_size: 10, stattrak: false, inputs: actualInputs }))
-    } catch (problem) {
-      setError(errorMessage(problem, 'Не удалось проверить контракт'))
-    } finally {
-      setSimulating(false)
-    }
-  }
-
   useEffect(() => {
-    if (appMode !== 'simulate' || !simulationReady) return
-    const timer = window.setTimeout(() => { void simulate() }, 250)
-    return () => window.clearTimeout(timer)
-  }, [appMode, simulationInputs, simulationReady])
-
-  useEffect(() => {
-    if (appMode !== 'simulate') return
-    const inputs = simulationInputs
-      .filter(input => input.skinId)
-      .map(input => {
-        const floatValue = Number(input.floatValue)
-        return { skin_id: input.skinId, float_value: hasFiniteFloat(input.floatValue) && Number.isFinite(floatValue) ? floatValue : undefined }
-      })
-    if (!inputs.length) {
-      setPartialSimulation(null)
-      setPartialSimulationError(null)
-      return
-    }
+    if (appMode !== 'simulate' || invalidSlot >= 0 || !simulationRarity) return
     let cancelled = false
-    const timer = window.setTimeout(() => {
-      void backend.previewPartial<PartialSimulation>({ stattrak: false, inputs })
-        .then(result => { if (!cancelled) { setPartialSimulation(result); setPartialSimulationError(null) } })
-        .catch(problem => { if (!cancelled) { setPartialSimulation(null); setPartialSimulationError(errorMessage(problem, 'Не удалось построить предварительный прогноз')) } })
-    }, 150)
+    async function calculate() {
+      let result: InventoryResult
+      try {
+        if (simulationReady) {
+          const inputs = simulationInputs.map(input => ({ skin_id: input.skinId, float_value: Number(input.floatValue) }))
+          const exact = await backend.analyze<Simulation>({ contract_size: 10, stattrak: false, inputs })
+          result = { inputs: simulationInputs, exact }
+        } else {
+          const inputs = simulationInputs.map(input => input.skinId ? {
+            skin_id: input.skinId,
+            float_value: input.floatValue.trim() ? Number(input.floatValue) : undefined,
+          } : null)
+          const partial = await backend.previewPartial<PartialSimulation>({ stattrak: false, inputs })
+          result = { inputs: simulationInputs, partial }
+        }
+      } catch (problem) {
+        result = { inputs: simulationInputs, error: errorMessage(problem, 'Не удалось рассчитать контракт') }
+      }
+      if (!cancelled) setInventoryResult(result)
+    }
+    const timer = window.setTimeout(() => { void calculate() }, 150)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [appMode, simulationInputs])
+  }, [appMode, simulationInputs, simulationRarity, simulationReady, invalidSlot])
 
   async function toggleMarket(enabled: boolean) {
     try {
@@ -402,6 +398,7 @@ export default function App() {
     </section>
 
     {appMode === 'plan' && <>
+    {planError && <section className="container error" role="alert">{planError}</section>}
     <section className="container workspace">
       <form className="planner card" onSubmit={requestPlan}>
         <div className="section-heading"><div><h2>Что хотите получить?</h2></div><span className="tag">Контракт из 10 предметов</span></div>
@@ -418,6 +415,7 @@ export default function App() {
               <label>Тип цели
                 <select value={targetMode} onChange={event => setTargetMode(event.target.value as TargetMode)}>
                   <option value="exact">Точное значение</option>
+                  <option value="maximum">Не выше</option>
                   <option value="range">Диапазон</option>
                 </select>
               </label>
@@ -460,7 +458,7 @@ export default function App() {
       <div className="result-banner">
         <span className={`status ${plan.status}`}>{plan.status === 'closest' ? 'ближайший вариант' : 'подходит'}</span>
         <div><strong>{planSummary(plan.status)}</strong></div>
-        <button className="secondary" onClick={() => { setSimulationInputs(plan.selected_inputs.map(item => ({ skinId: item.skin_id, floatValue: String(item.float_value.value) }))); setAppMode('simulate') }} disabled={simulating}>{simulating ? 'Проверяю…' : 'Открыть в симуляторе'}</button>
+        <button className="secondary" onClick={() => { setSimulationInputs(plan.selected_inputs.map(item => ({ skinId: item.skin_id, floatValue: String(item.float_value.value) }))); setAppMode('simulate') }}>Открыть в симуляторе</button>
       </div>
       <div className="metric-grid">
         <div className="metric"><span>Прогноз target float</span><strong><FloatValue value={plan.predicted_target_float} /></strong><small>{plan.target_wear.name}</small></div>
@@ -501,13 +499,13 @@ export default function App() {
             <input aria-label={`Float предмета ${index + 1}`} inputMode="decimal" placeholder="Exact float" value={input.floatValue} onChange={event => updateSimulationInput(index, { floatValue: event.target.value })} />
           </div>)}
         </div>
-        <div className="simulation-status"><span>{simulationReady ? (simulating ? 'Пересчитываю…' : 'Контракт заполнен — результат обновляется автоматически.') : `Заполнено: ${simulationInputs.filter(input => input.skinId && hasFiniteFloat(input.floatValue)).length} / 10`}</span>{simulationRarity && <button type="button" className="text-button" onClick={resetSimulation}>Начать другой контракт</button>}</div>
+        <div className="simulation-status"><span>{simulationReady && !currentInventory ? 'Пересчитываю…' : `Заполнено: ${filledSlots} / 10`}</span>{simulationRarity && <button type="button" className="text-button" onClick={resetSimulation}>Начать другой контракт</button>}</div>
       </div>
       {!simulationReady && partialSimulation && <div className="simulation-output partial-output">
-        <div className="section-heading compact"><div><h3>Что уже может выпасть</h3><p>Это предварительный список из выбранных коллекций. Незанятые слоты и float ещё могут расширить список outcomes и диапазон float.</p></div></div>
+        <div className="section-heading compact"><div><h3>Что уже может выпасть</h3><p>Показаны исходы из выбранных коллекций. Предмет из другой коллекции может добавить исходы. Указанные float уточняют диапазон.</p></div></div>
         <div className="table-wrap"><table><thead><tr><th>Возможный результат</th><th>Шанс с текущими данными</th><th>Выбрано из коллекции</th><th>Возможный float</th></tr></thead><tbody>{partialSimulation.outcomes.map(outcome => <tr key={outcome.skin_id}><td><strong>{outcome.skin_name}</strong><span className="subtle">{outcome.collection_name}</span></td><td>{percentRange(outcome.probability_min, outcome.probability_max)}</td><td>{outcome.known_inputs_from_collection} / 10</td><td><FloatValue value={outcome.predicted_float_min} /> — <FloatValue value={outcome.predicted_float_max} /></td></tr>)}</tbody></table></div>
       </div>}
-      {!simulationReady && partialSimulationError && <p className="simulation-error">{partialSimulationError}</p>}
+      {simulationError && <p className="simulation-error" role="alert">{simulationError}</p>}
       {simulation && <div className="simulation-output"><div className="average">Средний adjusted float: <FloatValue value={simulation.average_adjusted} /></div><OutcomeTable outcomes={simulation.outcomes} /></div>}
     </section>}
 

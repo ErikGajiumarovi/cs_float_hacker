@@ -260,6 +260,22 @@ impl Catalog {
             .collect()
     }
 
+    pub(crate) fn has_other_trade_up_collection(
+        &self,
+        selected: &Skin,
+        output_rarity: Rarity,
+        stattrak: bool,
+    ) -> bool {
+        self.skins.iter().any(|input| {
+            input.collection_id != selected.collection_id
+                && input.rarity == selected.rarity
+                && (!stattrak || input.stattrak_supported)
+                && self.skins.iter().any(|output| {
+                    output.collection_id == input.collection_id && output.rarity == output_rarity
+                })
+        })
+    }
+
     pub fn input_skins_for_target(&self, target: &Skin) -> Vec<&Skin> {
         let Some(input_rarity) = target.rarity.previous() else {
             return Vec::new();
