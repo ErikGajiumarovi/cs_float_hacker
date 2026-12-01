@@ -172,10 +172,12 @@ outcome pools.
    повторного использования одного listing.
 4. [x] Отдавать 10 purchase/inspect ссылок и пересчитывать корзину при новом
    запросе плана. UI показывает статус provider и свежесть cache.
-5. [~] Normal Steam flow проверен как отдельный live-путь в desktop приложении. Для StatTrak provider
-   фильтрует только exact `StatTrak™` market hash и не подмешивает normal-лоты,
-   но публичная SSR group-страница пока не даёт подтверждённого отдельного
-   StatTrak filter; нужен регулярный live regression smoke-test.
+5. [x] Для обычных и StatTrak-лотов provider передаёт фильтр Steam
+   `category_Quality` (`normal` или `strange`) и сверяет название и износ
+   каждой позиции с её `market_hash_name`. Публичная групповая страница
+   AK-47 | Cartel вернула 20 StatTrak-лотов при фильтре `strange`.
+   2 декабря 2026 года live-проверка собрала отдельные корзины из десяти
+   обычных и десяти StatTrak-лотов с ценами, float и ссылками осмотра.
 
 **Результат этапа:** пользователь получает реально покупаемый набор предметов для крафта.
 
@@ -189,8 +191,8 @@ Live Market включён в настройках desktop-приложения,
 
 Тестовая граница Steam изолирована: production fetcher читает live SSR HTML,
 а обычные Rust-тесты подают в parser/pagination/cache фиксированные HTML
-страницы через in-memory fetcher. Live-проверка выполняется вручную из UI с
-явным включением Market.
+страницы через in-memory fetcher. Live-проверку можно запустить из интерфейса
+с включённым Market или отдельной командой `./scripts/smoke-steam-market.sh`.
 
 ### Этап 4 — ценность и надёжность
 
@@ -209,7 +211,7 @@ bit-exact совпадением, намеренно покрыв границы
 перестановки одинакового набора входов. Каждая новая запись должна содержать
 публичную evidence URL и автоматически сохранит версию каталога, использованную
 для расчёта. Регулярно запускать `./scripts/smoke-steam-market.sh` (включая
-отдельный StatTrak smoke-test после подтверждения фильтра), так как формат
+проверку StatTrak с флагом `--stattrak`), так как формат
 Market не является API. Параллельно нужен отдельный versioned unusual/loot
 mapping для 5 Covert → knife/gloves.
 

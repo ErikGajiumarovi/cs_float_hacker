@@ -1,19 +1,19 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use reqwest::{Client, Url};
+use reqwest::{Client, Url, header::LOCATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{sync::Mutex, time::sleep};
 
 use crate::{
     catalog::Catalog,
-    domain::{FixtureListing, PlanRequest, PlannerError, Skin},
+    domain::{FixtureListing, PlanRequest, PlannerError, Skin, wear_info},
 };
 
 const DEFAULT_STEAM_MARKET_BASE: &str = "https://steamcommunity.com/market/listings/730/";
@@ -25,6 +25,7 @@ const MAX_PAGES_PER_SKIN: usize = MAX_CANDIDATES_PER_SKIN / PAGE_SIZE;
 const MAX_SKINS_PER_LIVE_PLAN: usize = 5;
 const MAX_REQUESTS_PER_LIVE_PLAN: usize = 20;
 const STEAM_USD_CURRENCY: u8 = 1;
+const CS2_APP_ID: u64 = 730;
 
 const WEAR_VARIANTS: [(&str, f32, f32); 5] = [
     ("Factory New", 0.0, 0.07),
@@ -107,7 +108,13 @@ struct CachedSearch {
     listings: Vec<FixtureListing>,
 }
 
-type PageFetchFuture = Pin<Box<dyn Future<Output = Result<SteamMarketPage, PlannerError>> + Send>>;
+enum MarketPageResponse {
+    Page(SteamMarketPage),
+    Redirect(Url),
+}
+
+type PageFetchFuture =
+    Pin<Box<dyn Future<Output = Result<MarketPageResponse, PlannerError>> + Send>>;
 
 /// The only live-network boundary of the Market provider.  Keeping it behind
 /// this small interface lets parser, pagination, cache and optimizer tests use
@@ -134,9 +141,23 @@ impl MarketPageFetcher for HttpMarketPageFetcher {
                     PlannerError::Catalog(format!("Steam Market listing request failed: {error}"))
                 })?;
             let status = response.status();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|location| response.url().join(location).ok())
+                    .ok_or_else(|| {
+                        PlannerError::Catalog(
+                            "Steam Market redirect has no valid destination".to_owned(),
+                        )
+                    })?;
+                return Ok(MarketPageResponse::Redirect(location));
+            }
             if !status.is_success() {
                 return Err(PlannerError::Catalog(format!(
-                    "Steam Market listing request returned HTTP {status}"
+                    "Steam Market listing request returned HTTP {status} for {}",
+                    response.url()
                 )));
             }
             let html = response.text().await.map_err(|error| {
@@ -144,16 +165,17 @@ impl MarketPageFetcher for HttpMarketPageFetcher {
                     "Steam Market listing response could not be read: {error}"
                 ))
             })?;
-            parse_steam_market_page(&html).map_err(|error| {
-                PlannerError::Catalog(format!("Steam Market listing HTML is invalid: {error}"))
-            })
+            parse_steam_market_page(&html)
+                .map(MarketPageResponse::Page)
+                .map_err(|error| {
+                    PlannerError::Catalog(format!("Steam Market listing HTML is invalid: {error}"))
+                })
         })
     }
 }
 
-/// Reads the public server-rendered Steam Community Market page.  The modern
-/// Market page embeds the current listings in `window.SSR.renderContext`; it
-/// includes the asset's raw float and the property used by its inspect link.
+/// Reads listings, raw floats and inspect payloads from the public
+/// server-rendered Steam Community Market page.
 /// No Steam account, session cookie or third-party marketplace is used.
 pub struct SteamCommunityMarketProvider {
     page_fetcher: Arc<dyn MarketPageFetcher>,
@@ -187,6 +209,8 @@ impl SteamCommunityMarketProvider {
         ));
         let client = Client::builder()
             .timeout(Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|error| format!("cannot create Steam Market client: {error}"))?;
         Ok(Self {
@@ -233,7 +257,7 @@ impl SteamCommunityMarketProvider {
                 request.target_skin_id
             ))
         })?;
-        let candidate_skins = catalog.input_skins_for_target(target);
+        let candidate_skins = catalog.input_skins_for_variant(target, request.stattrak);
         if candidate_skins.len() > MAX_SKINS_PER_LIVE_PLAN {
             return Err(PlannerError::Catalog(format!(
                 "Steam Market request budget exceeded: this plan needs {} input-skin searches, while the desktop safety limit is {MAX_SKINS_PER_LIVE_PLAN}. Disable live Market to calculate ideal_math, or narrow the target/owned inputs.",
@@ -245,15 +269,21 @@ impl SteamCommunityMarketProvider {
         let candidate_count = candidate_skins.len();
         for (index, skin) in candidate_skins.into_iter().enumerate() {
             let skins_remaining = candidate_count - index;
-            let page_budget = (remaining_pages / skins_remaining).max(1);
-            let fetched = self
-                .fetch_for_skin_with_budget(skin, request.stattrak, page_budget)
-                .await?;
+            let page_budget = remaining_pages / skins_remaining;
+            let result = self
+                .fetch_for_skin_with_budget(skin, request.stattrak, page_budget, &mut listings)
+                .await;
+            if let Err(error) = result {
+                if listings.is_empty() {
+                    return Err(error);
+                }
+                break;
+            }
             remaining_pages = remaining_pages.saturating_sub(page_budget);
-            listings.extend(fetched);
         }
         listings.sort_by_key(|listing| (listing.price_cents, listing.id.clone()));
-        listings.dedup_by(|left, right| left.id == right.id);
+        let mut seen = HashSet::new();
+        listings.retain(|listing| seen.insert(listing.id.clone()));
         Ok(listings)
     }
 
@@ -263,8 +293,14 @@ impl SteamCommunityMarketProvider {
         skin: &Skin,
         stattrak: bool,
     ) -> Result<Vec<FixtureListing>, PlannerError> {
-        self.fetch_for_skin_with_budget(skin, stattrak, MAX_PAGES_PER_SKIN)
-            .await
+        let mut listings = Vec::new();
+        let result = self
+            .fetch_for_skin_with_budget(skin, stattrak, MAX_PAGES_PER_SKIN, &mut listings)
+            .await;
+        if listings.is_empty() {
+            result?;
+        }
+        Ok(listings)
     }
 
     async fn fetch_for_skin_with_budget(
@@ -272,88 +308,122 @@ impl SteamCommunityMarketProvider {
         skin: &Skin,
         stattrak: bool,
         page_budget: usize,
-    ) -> Result<Vec<FixtureListing>, PlannerError> {
+        all_listings: &mut Vec<FixtureListing>,
+    ) -> Result<(), PlannerError> {
         let key = SearchKey {
             skin_id: skin.id.clone(),
             stattrak,
         };
         if let Some(cached) = self.cache.lock().await.get(&key).cloned() {
             if cached.fetched_at.elapsed() < self.cache_ttl {
-                return Ok(cached.listings);
+                all_listings.extend(cached.listings);
+                return Ok(());
             }
         }
         if stattrak && !skin.stattrak_supported {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        let wears = eligible_wears(skin);
-        if wears.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Steam returns 20 entries per SSR response.  Split the fixed ten-page
-        // budget across the valid exteriors, so wide-cap skins retain coverage
-        // instead of collecting all candidates from just one exterior.
-        let pages_per_wear = page_budget.min(MAX_PAGES_PER_SKIN).div_ceil(wears.len());
         let mut listings = Vec::new();
+        let result = self
+            .collect_skin_pages(skin, stattrak, page_budget, &mut listings)
+            .await;
+        listings.sort_by_key(|listing| (listing.price_cents, listing.id.clone()));
+        if result.is_ok() {
+            self.cache.lock().await.insert(
+                key,
+                CachedSearch {
+                    fetched_at: Instant::now(),
+                    listings: listings.clone(),
+                },
+            );
+        }
+        all_listings.extend(listings);
+        result
+    }
+
+    async fn collect_skin_pages(
+        &self,
+        skin: &Skin,
+        stattrak: bool,
+        page_budget: usize,
+        listings: &mut Vec<FixtureListing>,
+    ) -> Result<(), PlannerError> {
+        let mut requests_remaining = page_budget.min(MAX_PAGES_PER_SKIN);
+        let mut searches: VecDeque<_> = eligible_wears(skin)
+            .into_iter()
+            .map(|wear| (market_hash_name(skin, wear, stattrak), 0))
+            .collect();
+        let mut grouped = false;
         let mut seen = HashSet::new();
-        for wear in wears {
-            if listings.len() >= MAX_CANDIDATES_PER_SKIN {
+        while let Some((mut name, start)) = searches.pop_front() {
+            let Some(page) = self
+                .fetch_page(&name, start, stattrak, &mut requests_remaining)
+                .await?
+            else {
+                break;
+            };
+            if let Some(returned) = page.start.filter(|&returned| returned != start) {
+                return Err(PlannerError::Catalog(format!(
+                    "Steam Market returned offset {returned} for requested offset {start}"
+                )));
+            }
+            if !grouped
+                && let Some(group) = page.group.filter(|group| group.members.contains(&name))
+            {
+                // An exact exterior can resolve to an unfiltered group that
+                // already contains the other exteriors for the same skin.
+                name = group.name;
+                searches.clear();
+                grouped = true;
+            }
+
+            for listing in page.listings {
+                let Some(raw_float) = listing.raw_float() else {
+                    continue;
+                };
+                if !raw_float.is_finite()
+                    || raw_float < skin.min_float
+                    || raw_float > skin.max_float
+                {
+                    continue;
+                }
+                let exact_name = market_hash_name(skin, wear_info(raw_float).name, stattrak);
+                if listing.description.market_hash_name != exact_name
+                    || (!grouped && name != exact_name)
+                {
+                    continue;
+                }
+                let Some(price_cents) = listing.buyer_price_cents() else {
+                    continue;
+                };
+                let Some(inspect_link) = listing.inspect_link() else {
+                    continue;
+                };
+                if !listing.has_valid_id() || !seen.insert(listing.listing_id.clone()) {
+                    continue;
+                }
+                listings.push(FixtureListing {
+                    market_url: self.market_url(&exact_name, &listing.listing_id)?,
+                    id: listing.listing_id,
+                    skin_id: skin.id.clone(),
+                    float_value: raw_float,
+                    price_cents,
+                    source: "steam_community_market".to_owned(),
+                    inspect_link: Some(inspect_link),
+                });
+                if listings.len() == MAX_CANDIDATES_PER_SKIN {
+                    break;
+                }
+            }
+            if listings.len() == MAX_CANDIDATES_PER_SKIN || requests_remaining == 0 {
                 break;
             }
-            let market_hash_name = market_hash_name(skin, wear, stattrak);
-            let mut start = 0;
-            for _ in 0..pages_per_wear {
-                if listings.len() >= MAX_CANDIDATES_PER_SKIN {
-                    break;
-                }
-                let page = self.fetch_page(&market_hash_name, start).await?;
-                let received = page.listings.len();
-                for listing in page.listings {
-                    if listing.description.market_hash_name != market_hash_name {
-                        continue;
-                    }
-                    let Some(raw_float) = listing.raw_float() else {
-                        continue;
-                    };
-                    if !raw_float.is_finite()
-                        || raw_float < skin.min_float
-                        || raw_float > skin.max_float
-                    {
-                        continue;
-                    }
-                    let Some(inspect_link) = listing.inspect_link() else {
-                        continue;
-                    };
-                    if seen.insert(listing.listing_id.clone()) {
-                        listings.push(FixtureListing {
-                            id: listing.listing_id.clone(),
-                            skin_id: skin.id.clone(),
-                            float_value: raw_float,
-                            price_cents: listing.buyer_price_cents(),
-                            market_url: self.market_url(&market_hash_name, &listing.listing_id)?,
-                            source: "steam_community_market".to_owned(),
-                            inspect_link: Some(inspect_link),
-                        });
-                    }
-                    if listings.len() == MAX_CANDIDATES_PER_SKIN {
-                        break;
-                    }
-                }
-                if !page.more || received == 0 {
-                    break;
-                }
-                start += received;
+            if page.more && page.row_count > 0 {
+                searches.push_back((name, start + page.row_count));
             }
         }
-        listings.sort_by_key(|listing| (listing.price_cents, listing.id.clone()));
-        self.cache.lock().await.insert(
-            key,
-            CachedSearch {
-                fetched_at: Instant::now(),
-                listings: listings.clone(),
-            },
-        );
-        Ok(listings)
+        Ok(())
     }
 
     fn listing_page_url(&self, market_hash_name: &str) -> Result<Url, PlannerError> {
@@ -384,14 +454,27 @@ impl SteamCommunityMarketProvider {
         &self,
         market_hash_name: &str,
         start: usize,
-    ) -> Result<SteamMarketPage, PlannerError> {
-        self.wait_for_rate_limit().await;
-        let mut url = self.listing_page_url(market_hash_name)?;
-        url.query_pairs_mut()
-            .append_pair("start", &start.to_string())
-            .append_pair("currency", &STEAM_USD_CURRENCY.to_string())
-            .append_pair("language", "english");
-        self.page_fetcher.fetch_page(url).await
+        stattrak: bool,
+        requests_remaining: &mut usize,
+    ) -> Result<Option<SteamMarketPage>, PlannerError> {
+        let mut url = market_search_url(self.listing_page_url(market_hash_name)?, start, stattrak);
+        while *requests_remaining > 0 {
+            self.wait_for_rate_limit().await;
+            *requests_remaining -= 1;
+            match self.page_fetcher.fetch_page(url.clone()).await? {
+                MarketPageResponse::Page(page) => return Ok(Some(page)),
+                MarketPageResponse::Redirect(location) => {
+                    let location = market_search_url(location, start, stattrak);
+                    if location.origin() != url.origin() || location == url {
+                        return Err(PlannerError::Catalog(
+                            "Steam Market redirect has an unexpected destination".to_owned(),
+                        ));
+                    }
+                    url = location;
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn wait_for_rate_limit(&self) {
@@ -406,10 +489,36 @@ impl SteamCommunityMarketProvider {
     }
 }
 
+fn market_search_url(mut url: Url, start: usize, stattrak: bool) -> Url {
+    let other_parameters: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_ref(),
+                "start" | "currency" | "language" | "category_Quality"
+            )
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(other_parameters)
+        .append_pair("start", &start.to_string())
+        .append_pair("currency", &STEAM_USD_CURRENCY.to_string())
+        .append_pair("language", "english")
+        .append_pair(
+            "category_Quality",
+            if stattrak { "strange" } else { "normal" },
+        );
+    url
+}
+
 fn eligible_wears(skin: &Skin) -> Vec<&'static str> {
     WEAR_VARIANTS
         .iter()
-        .filter(|(_, lower, upper)| skin.min_float < *upper && skin.max_float > *lower)
+        .filter(|(_, lower, upper)| {
+            (skin.min_float < *upper || *upper == 1.0) && skin.max_float >= *lower
+        })
         .map(|(name, _, _)| *name)
         .collect()
 }
@@ -427,29 +536,56 @@ fn env_u64(name: &str, default: u64, minimum: u64, maximum: u64) -> u64 {
         .clamp(minimum, maximum)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct SteamMarketPage {
+    more: bool,
+    start: Option<usize>,
+    row_count: usize,
+    listings: Vec<SteamListing>,
+    group: Option<MarketGroup>,
+}
+
+#[derive(Debug)]
+struct MarketGroup {
+    name: String,
+    members: HashSet<String>,
+}
+
+#[derive(Deserialize)]
+struct SteamMarketPageData {
     #[serde(default)]
     more: bool,
-    #[serde(default)]
-    listings: Vec<SteamListing>,
+    start: Option<usize>,
+    listings: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SteamListing {
     #[serde(rename = "listingid")]
     listing_id: String,
-    #[serde(rename = "unPrice", default)]
+    #[serde(rename = "eCurrency")]
+    currency: u8,
+    #[serde(rename = "unPrice")]
     price_cents: u64,
-    #[serde(rename = "unFee", default)]
+    #[serde(rename = "unFee")]
     fee_cents: u64,
     description: SteamDescription,
     asset: SteamAsset,
 }
 
 impl SteamListing {
-    fn buyer_price_cents(&self) -> u64 {
-        self.price_cents.saturating_add(self.fee_cents)
+    fn has_valid_id(&self) -> bool {
+        self.listing_id.bytes().all(|byte| byte.is_ascii_digit())
+            && self.listing_id.parse::<u64>().is_ok_and(|id| id > 0)
+    }
+
+    fn buyer_price_cents(&self) -> Option<u64> {
+        if self.currency != STEAM_USD_CURRENCY {
+            return None;
+        }
+        self.price_cents
+            .checked_add(self.fee_cents)
+            .filter(|&total| total > 0)
     }
 
     fn raw_float(&self) -> Option<f32> {
@@ -462,17 +598,21 @@ impl SteamListing {
     }
 
     fn inspect_link(&self) -> Option<String> {
+        const INSPECT_TEMPLATE: &str = "steam://run/730//+csgo_econ_action_preview%20%propid:6%";
         let action = self
             .description
             .market_actions
             .iter()
-            .find(|action| action.link.contains("csgo_econ_action_preview"))?;
+            .find(|action| action.link == INSPECT_TEMPLATE)?;
         let value = self
             .asset
             .asset_properties
             .iter()
             .find(|property| property.property_id == 6)
-            .and_then(|property| property.string_value.as_deref())?;
+            .and_then(|property| property.string_value.as_deref())
+            .filter(|value| {
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })?;
         Some(action.link.replace("%propid:6%", value))
     }
 }
@@ -505,7 +645,154 @@ struct SteamAssetProperty {
     string_value: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ValveSsrData {
+    render_context: SteamRenderContext,
+    #[serde(default)]
+    loader_data: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SteamRenderContext {
+    query_data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SteamMarketLoader {
+    appid: u64,
+    listing_query: Value,
+}
+
 fn parse_steam_market_page(html: &str) -> Result<SteamMarketPage, String> {
+    let script = valve_ssr_data(html);
+    let (context, listing_query) = if let Some(script) = script {
+        let ssr: ValveSsrData = serde_json::from_str(script)
+            .map_err(|error| format!("cannot decode the valve-ssr-data script: {error}"))?;
+        let listing_query = ssr
+            .loader_data
+            .iter()
+            .filter_map(|loader| serde_json::from_str::<SteamMarketLoader>(loader).ok())
+            .find(|loader| loader.appid == CS2_APP_ID)
+            .map(|loader| loader.listing_query);
+        (ssr.render_context, listing_query)
+    } else {
+        (legacy_render_context(html)?, None)
+    };
+    let query_data: Value = serde_json::from_str(&context.query_data)
+        .map_err(|error| format!("cannot decode Market queryData: {error}"))?;
+    let queries = query_data
+        .get("queries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "SSR queryData has no queries".to_owned())?;
+    let mut market_queries = queries.iter().filter_map(|query| {
+        let [kind, params] = query.get("queryKey")?.as_array()?.as_slice() else {
+            return None;
+        };
+        (kind.as_str() == Some("market_item_search")
+            && params.get("appid")?.as_u64() == Some(CS2_APP_ID)
+            && listing_query
+                .as_ref()
+                .is_none_or(|expected| expected == params))
+        .then_some((query, params))
+    });
+    let market_query = market_queries.next();
+    if market_queries.next().is_some() {
+        return Err("multiple matching Market listing queries in SSR queryData".to_owned());
+    }
+    let (page, group) = if let Some((query, params)) = market_query {
+        (
+            query.pointer("/state/data/pages/0"),
+            market_group(queries, params),
+        )
+    } else if script.is_none() {
+        let mut pages = queries.iter().filter_map(|query| {
+            query
+                .pointer("/state/data/pages/0")
+                .filter(|page| page.get("listings").is_some())
+        });
+        let page = pages.next();
+        if pages.next().is_some() {
+            return Err("multiple legacy Market listings pages in SSR queryData".to_owned());
+        }
+        (page, None)
+    } else {
+        (None, None)
+    };
+    let page =
+        page.ok_or_else(|| "Market listings page is absent from SSR queryData".to_owned())?;
+    let page = SteamMarketPageData::deserialize(page)
+        .map_err(|error| format!("cannot decode Market listings page: {error}"))?;
+    if market_query.is_some() && page.start.is_none() {
+        return Err("Market listings page has no offset".to_owned());
+    }
+    Ok(SteamMarketPage {
+        more: page.more,
+        start: page.start,
+        row_count: page.listings.len(),
+        listings: page
+            .listings
+            .into_iter()
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect(),
+        group,
+    })
+}
+
+fn market_group(queries: &[Value], params: &Value) -> Option<MarketGroup> {
+    let name = params.get("strItemName")?.as_str()?;
+    if !params
+        .get("filters")?
+        .as_object()?
+        .keys()
+        .all(|key| key == "Quality")
+        || !params.get("accessoryFilters")?.as_object()?.is_empty()
+        || !params.get("propertyFilters")?.as_object()?.is_empty()
+    {
+        return None;
+    }
+    let members: HashSet<_> = queries
+        .iter()
+        .filter_map(|query| {
+            let [market, kind, appid, hash_name] = query.get("queryKey")?.as_array()?.as_slice()
+            else {
+                return None;
+            };
+            if market.as_str() != Some("market")
+                || kind.as_str() != Some("description")
+                || appid.as_u64() != Some(CS2_APP_ID)
+                || query
+                    .pointer("/state/data/market_bucket_group_id")?
+                    .as_str()
+                    != Some(name)
+            {
+                return None;
+            }
+            Some(hash_name.as_str()?.to_owned())
+        })
+        .collect();
+    (!members.is_empty()).then(|| MarketGroup {
+        name: name.to_owned(),
+        members,
+    })
+}
+
+fn valve_ssr_data(html: &str) -> Option<&str> {
+    for (offset, _) in html.match_indices("<script") {
+        let (tag, body) = html[offset + "<script".len()..].split_once('>')?;
+        if tag
+            .split_ascii_whitespace()
+            .any(|attribute| matches!(attribute, r#"id="valve-ssr-data""# | "id='valve-ssr-data'"))
+        {
+            return body.split_once("</script>").map(|(script, _)| script);
+        }
+    }
+    None
+}
+
+fn legacy_render_context(html: &str) -> Result<SteamRenderContext, String> {
     const MARKER: &str = "window.SSR.renderContext=JSON.parse(";
     let start = html
         .find(MARKER)
@@ -514,9 +801,7 @@ fn parse_steam_market_page(html: &str) -> Result<SteamMarketPage, String> {
     let literal = extract_json_string_literal(&html[start..])?;
     let mut context: Value = serde_json::from_str(literal)
         .map_err(|error| format!("cannot decode SSR string literal: {error}"))?;
-    // The current Market HTML applies JSON.parse to a JSON string which itself
-    // contains serialized context.  Accept either that form or a one-level
-    // form, but cap recursion so malformed HTML cannot consume unbounded work.
+    // The legacy script can wrap its serialized render context twice.
     for _ in 0..2 {
         let Some(serialized) = context.as_str() else {
             break;
@@ -524,25 +809,8 @@ fn parse_steam_market_page(html: &str) -> Result<SteamMarketPage, String> {
         context = serde_json::from_str(serialized)
             .map_err(|error| format!("cannot decode nested SSR context: {error}"))?;
     }
-    let query_data = context
-        .get("queryData")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "SSR context has no queryData".to_owned())?;
-    let queries: Value = serde_json::from_str(query_data)
-        .map_err(|error| format!("cannot decode Market queryData: {error}"))?;
-    let page = queries
-        .get("queries")
-        .and_then(Value::as_array)
-        .and_then(|queries| {
-            queries.iter().find_map(|query| {
-                query
-                    .pointer("/state/data/pages/0")
-                    .filter(|page| page.get("listings").is_some())
-            })
-        })
-        .ok_or_else(|| "Market listings page is absent from SSR queryData".to_owned())?;
-    serde_json::from_value(page.clone())
-        .map_err(|error| format!("cannot decode Market listings page: {error}"))
+    serde_json::from_value(context)
+        .map_err(|error| format!("cannot decode the legacy SSR render context: {error}"))
 }
 
 fn extract_json_string_literal(input: &str) -> Result<&str, String> {
@@ -565,63 +833,90 @@ fn extract_json_string_literal(input: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
+    use std::sync::Mutex as StdMutex;
 
     use super::*;
     use crate::domain::{PlanningPriority, TargetConstraint};
+    use serde_json::json;
 
     struct FixturePageFetcher {
-        pages: Arc<HashMap<usize, String>>,
-        calls: Arc<AtomicUsize>,
+        pages: HashMap<usize, String>,
+        calls: StdMutex<Vec<Url>>,
+        first_redirect: Option<Url>,
     }
 
     impl FixturePageFetcher {
         fn new(pages: HashMap<usize, String>) -> Arc<Self> {
             Arc::new(Self {
-                pages: Arc::new(pages),
-                calls: Arc::new(AtomicUsize::new(0)),
+                pages,
+                calls: StdMutex::new(Vec::new()),
+                first_redirect: None,
             })
         }
     }
 
     impl MarketPageFetcher for FixturePageFetcher {
         fn fetch_page(&self, url: Url) -> PageFetchFuture {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let start = url
-                .query_pairs()
-                .find_map(|(key, value)| (key == "start").then(|| value.parse::<usize>().ok()))
-                .flatten()
-                .unwrap_or(0);
+            let start = parameter(&url, "start").unwrap().parse().unwrap();
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(url);
+            if calls.len() == 1
+                && let Some(location) = self.first_redirect.clone()
+            {
+                return Box::pin(async move { Ok(MarketPageResponse::Redirect(location)) });
+            }
             let html = self.pages.get(&start).cloned();
             Box::pin(async move {
                 let html = html.ok_or_else(|| {
-                    PlannerError::Catalog(format!("fixture has no Market page at start={start}"))
+                    PlannerError::Catalog(format!("fixture HTTP 429 at start={start}"))
                 })?;
-                parse_steam_market_page(&html).map_err(PlannerError::Catalog)
+                parse_steam_market_page(&html)
+                    .map(MarketPageResponse::Page)
+                    .map_err(PlannerError::Catalog)
             })
         }
+    }
+
+    fn parameter(url: &Url, name: &str) -> Option<String> {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
     }
 
     #[tokio::test]
     async fn steam_provider_parses_html_price_float_and_inspect_link_and_uses_cache() {
         let skin = test_skin(0.45, 1.0);
         let item = market_hash_name(&skin, "Battle-Scarred", false);
+        let good_id = "466650427919432759";
+        let valid = listing(good_id, &item, 0.55, 1222, 183, "ABCDEF");
+        let mut foreign_currency = listing("1", &item, 0.55, 1, 1, "ABCDEF");
+        foreign_currency["eCurrency"] = json!(3);
+        let mut missing_currency = listing("2", &item, 0.55, 1, 1, "ABCDEF");
+        missing_currency
+            .as_object_mut()
+            .unwrap()
+            .remove("eCurrency");
+        let mut missing_fee = listing("3", &item, 0.55, 1, 1, "ABCDEF");
+        missing_fee.as_object_mut().unwrap().remove("unFee");
         let fetcher = FixturePageFetcher::new(HashMap::from([(
             0,
-            steam_html(serde_json::json!({
-              "more": false,
-              "listings": [
-                listing("good", &item, 0.55, 100, 15, "ABCDEF"),
-                listing("wrong-float", &item, 0.1, 1, 0, "NOPE"),
-                listing("wrong-name", "Other (Battle-Scarred)", 0.55, 1, 0, "OTHER")
-              ]
-            })),
+            steam_html(
+                &item,
+                0,
+                false,
+                vec![
+                    valid,
+                    foreign_currency,
+                    missing_currency,
+                    missing_fee,
+                    listing("4", &item, 0.55, 0, 0, "ABCDEF"),
+                    listing("5", &item, 0.55, u64::MAX, 1, "ABCDEF"),
+                    listing("6", &item, 0.10, 1, 1, "ABCDEF"),
+                    listing("7", "Other (Battle-Scarred)", 0.55, 1, 1, "ABCDEF"),
+                    listing("8", &item, 0.55, 1, 1, ""),
+                    listing("fake-id", &item, 0.55, 1, 1, "ABCDEF"),
+                ],
+            ),
         )]));
         let provider = SteamCommunityMarketProvider::for_test(
             "https://fixture.test/market/listings/730/".parse().unwrap(),
@@ -631,23 +926,247 @@ mod tests {
         let first = provider.fetch_for_skin(&skin, false).await.unwrap();
         let second = provider.fetch_for_skin(&skin, false).await.unwrap();
 
-        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            parameter(&calls[0], "category_Quality").as_deref(),
+            Some("normal")
+        );
+        assert_eq!(parameter(&calls[0], "currency").as_deref(), Some("1"));
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].id, "good");
+        assert_eq!(first[0].id, good_id);
         assert_eq!(first[0].float_value.to_bits(), 0.55_f32.to_bits());
-        assert_eq!(first[0].price_cents, 115);
+        assert_eq!(first[0].price_cents, 1405);
         assert_eq!(
             first[0].inspect_link.as_deref(),
             Some("steam://run/730//+csgo_econ_action_preview%20ABCDEF")
         );
         assert!(first[0].market_url.contains("buy=1"));
-        assert_eq!(second[0].id, "good");
+        assert_eq!(second[0].id, good_id);
     }
 
     #[test]
     fn parser_rejects_an_ssr_page_without_listing_context() {
         let error = parse_steam_market_page("<html><body>no SSR data</body></html>").unwrap_err();
         assert_eq!(error, "SSR render context is absent");
+    }
+
+    #[test]
+    fn parser_accepts_legacy_render_context() {
+        let query_data = json!({"queries": [{"state": {"data": {"pages": [{
+            "more": false,
+            "listings": [listing("1", "Input (Battle-Scarred)", 0.55, 100, 15, "ABCDEF")],
+        }]}}}]})
+        .to_string();
+        let context = json!({"queryData": query_data}).to_string();
+        let literal = serde_json::to_string(&context).unwrap();
+        let page = parse_steam_market_page(&format!(
+            "<script>window.SSR.renderContext=JSON.parse({literal});</script>"
+        ))
+        .unwrap();
+        assert_eq!(page.row_count, 1);
+        assert_eq!(page.listings[0].buyer_price_cents(), Some(115));
+    }
+
+    #[tokio::test]
+    async fn steam_provider_paginates_a_group_and_checks_exact_stattrak_exteriors() {
+        let skin = test_skin(0.15, 1.0);
+        let field_tested = market_hash_name(&skin, "Field-Tested", true);
+        let battle_scarred = market_hash_name(&skin, "Battle-Scarred", true);
+        let members = &[field_tested.as_str(), battle_scarred.as_str()];
+        let group = "G1807208A033004";
+        let duplicate = listing("1", &field_tested, 0.20, 500, 10, "ABCD");
+        let pages = HashMap::from([
+            (
+                0,
+                market_html(
+                    group,
+                    0,
+                    true,
+                    json!({}),
+                    vec![
+                        duplicate.clone(),
+                        listing("2", "Input (Field-Tested)", 0.20, 10, 1, "ABCD"),
+                        listing("3", &battle_scarred, 0.20, 10, 1, "ABCD"),
+                        json!({"listingid": "4"}),
+                    ],
+                    members,
+                ),
+            ),
+            (
+                4,
+                market_html(
+                    group,
+                    4,
+                    false,
+                    json!({"Quality": ["strange"]}),
+                    vec![
+                        duplicate,
+                        listing("5", "StatTrak™ Other (Battle-Scarred)", 0.55, 10, 1, "ABCD"),
+                        listing("6", &battle_scarred, 0.55, 100, 15, "ABCD"),
+                    ],
+                    members,
+                ),
+            ),
+        ]);
+        let fetcher = FixturePageFetcher::new(pages);
+        let provider = SteamCommunityMarketProvider::for_test(
+            "https://fixture.test/market/listings/730/".parse().unwrap(),
+            fetcher.clone(),
+        );
+        let listings = provider.fetch_for_skin(&skin, true).await.unwrap();
+
+        assert_eq!(
+            listings
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["6", "1"]
+        );
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].path(),
+            provider.listing_page_url(&field_tested).unwrap().path()
+        );
+        assert_eq!(
+            calls[1].path(),
+            provider.listing_page_url(group).unwrap().path()
+        );
+        assert_eq!(parameter(&calls[1], "start").as_deref(), Some("4"));
+        assert!(
+            calls
+                .iter()
+                .all(|url| parameter(url, "category_Quality").as_deref() == Some("strange"))
+        );
+    }
+
+    #[tokio::test]
+    async fn steam_provider_spends_a_fixed_budget_across_exteriors() {
+        let skin = test_skin(0.0, 1.0);
+        let item = market_hash_name(&skin, "Factory New", false);
+        let fetcher = FixturePageFetcher::new(HashMap::from([
+            (
+                0,
+                steam_html(
+                    &item,
+                    0,
+                    true,
+                    vec![listing("1", &item, 0.04, 100, 15, "ABCD")],
+                ),
+            ),
+            (
+                1,
+                steam_html(
+                    &item,
+                    1,
+                    true,
+                    vec![listing("1", &item, 0.04, 100, 15, "ABCD")],
+                ),
+            ),
+        ]));
+        let provider = SteamCommunityMarketProvider::for_test(
+            "https://fixture.test/market/listings/730/".parse().unwrap(),
+            fetcher.clone(),
+        );
+        let mut listings = Vec::new();
+        provider
+            .fetch_for_skin_with_budget(&skin, false, 6, &mut listings)
+            .await
+            .unwrap();
+
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(
+            calls[..5]
+                .iter()
+                .map(Url::path)
+                .collect::<HashSet<_>>()
+                .len(),
+            5
+        );
+        assert!(
+            calls[..5]
+                .iter()
+                .all(|url| parameter(url, "start").as_deref() == Some("0"))
+        );
+        assert_eq!(parameter(&calls[5], "start").as_deref(), Some("1"));
+        assert_eq!(calls[0].path(), calls[5].path());
+        assert_eq!(listings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn steam_provider_charges_redirects_to_the_request_budget() {
+        for budget in [1, 2] {
+            let skin = test_skin(0.45, 1.0);
+            let item = market_hash_name(&skin, "Battle-Scarred", false);
+            let fetcher = Arc::new(FixturePageFetcher {
+                pages: HashMap::from([(
+                    0,
+                    steam_html(
+                        &item,
+                        0,
+                        true,
+                        vec![listing("1", &item, 0.55, 100, 15, "ABCD")],
+                    ),
+                )]),
+                calls: StdMutex::new(Vec::new()),
+                first_redirect: Some(
+                    "https://fixture.test/market/listings/730/redirect"
+                        .parse()
+                        .unwrap(),
+                ),
+            });
+            let provider = SteamCommunityMarketProvider::for_test(
+                "https://fixture.test/market/listings/730/".parse().unwrap(),
+                fetcher.clone(),
+            );
+            let mut listings = Vec::new();
+            provider
+                .fetch_for_skin_with_budget(&skin, false, budget, &mut listings)
+                .await
+                .unwrap();
+            let calls = fetcher.calls.lock().unwrap();
+            assert_eq!(calls.len(), budget);
+            assert_eq!(listings.len(), budget - 1);
+            assert!(
+                calls
+                    .iter()
+                    .all(|url| parameter(url, "category_Quality").as_deref() == Some("normal"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn steam_provider_preserves_prior_rows_after_a_failed_page_and_skips_the_cache() {
+        let skin = test_skin(0.45, 1.0);
+        let item = market_hash_name(&skin, "Battle-Scarred", false);
+        let fetcher = FixturePageFetcher::new(HashMap::from([(
+            0,
+            steam_html(
+                &item,
+                0,
+                true,
+                vec![listing("1", &item, 0.55, 100, 15, "ABCD")],
+            ),
+        )]));
+        let provider = SteamCommunityMarketProvider::for_test(
+            "https://fixture.test/market/listings/730/".parse().unwrap(),
+            fetcher.clone(),
+        );
+        let listings = provider.fetch_for_skin(&skin, false).await.unwrap();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(fetcher.calls.lock().unwrap().len(), 2);
+        assert_eq!(provider.status().await.cached_searches, 0);
+
+        let empty_fetcher = FixturePageFetcher::new(HashMap::new());
+        let provider = SteamCommunityMarketProvider::for_test(
+            "https://fixture.test/market/listings/730/".parse().unwrap(),
+            empty_fetcher.clone(),
+        );
+        let error = provider.fetch_for_skin(&skin, false).await.unwrap_err();
+        assert!(error.to_string().contains("HTTP 429"));
+        assert_eq!(empty_fetcher.calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -659,22 +1178,16 @@ mod tests {
                 let entries = (start..start + PAGE_SIZE)
                     .map(|index| {
                         listing(
-                            &format!("listing-{index}"),
+                            &(index + 1).to_string(),
                             &item,
                             0.5 + (index as f64 / 10_000.0),
-                            index as u64,
+                            index as u64 + 1,
                             0,
-                            "PAYLOAD",
+                            "ABCDEF",
                         )
                     })
                     .collect::<Vec<_>>();
-                (
-                    start,
-                    steam_html(serde_json::json!({
-                      "more": start + PAGE_SIZE < MAX_CANDIDATES_PER_SKIN,
-                      "listings": entries,
-                    })),
-                )
+                (start, steam_html(&item, start, true, entries))
             })
             .collect();
         let fetcher = FixturePageFetcher::new(pages);
@@ -688,10 +1201,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(fetcher.calls.load(Ordering::Relaxed), MAX_PAGES_PER_SKIN);
+        assert_eq!(fetcher.calls.lock().unwrap().len(), MAX_PAGES_PER_SKIN);
         assert_eq!(listings.len(), MAX_CANDIDATES_PER_SKIN);
-        assert_eq!(listings.first().unwrap().id, "listing-0");
-        assert_eq!(listings.last().unwrap().id, "listing-199");
+        assert_eq!(listings.first().unwrap().id, "1");
+        assert_eq!(listings.last().unwrap().id, "200");
     }
 
     #[tokio::test]
@@ -709,10 +1222,12 @@ mod tests {
         let item = market_hash_name(input, "Battle-Scarred", false);
         let fetcher = FixturePageFetcher::new(HashMap::from([(
             0,
-            steam_html(serde_json::json!({
-              "more": false,
-              "listings": [listing("good", &item, 0.55, 100, 15, "ABCDEF")]
-            })),
+            steam_html(
+                &item,
+                0,
+                false,
+                vec![listing("1", &item, 0.55, 100, 15, "ABCDEF")],
+            ),
         )]));
         let provider = SteamCommunityMarketProvider::for_test(
             "https://fixture.test/market/listings/730/".parse().unwrap(),
@@ -756,10 +1271,14 @@ mod tests {
         fee: u64,
         inspect_payload: &str,
     ) -> Value {
-        serde_json::json!({
+        json!({
           "listingid": id,
+          "eCurrency": 1,
           "unPrice": price,
           "unFee": fee,
+          "unPricePerUnit": 1,
+          "unFeePerUnit": 1,
+          "strSubtotal": "$14.05",
           "description": {
             "market_hash_name": market_hash_name,
             "market_actions": [{"link":"steam://run/730//+csgo_econ_action_preview%20%propid:6%"}]
@@ -771,13 +1290,45 @@ mod tests {
         })
     }
 
-    fn steam_html(page: Value) -> String {
-        let query_data = serde_json::json!({
-            "queries": [{"state": {"data": {"pages": [page]}}}]
-        })
-        .to_string();
-        let context = serde_json::json!({"queryData": query_data}).to_string();
-        let nested = serde_json::to_string(&context).unwrap();
-        format!("<script>window.SSR.renderContext=JSON.parse({nested});</script>")
+    fn steam_html(name: &str, start: usize, more: bool, rows: Vec<Value>) -> String {
+        market_html(name, start, more, json!({}), rows, &[])
+    }
+
+    fn market_html(
+        name: &str,
+        start: usize,
+        more: bool,
+        filters: Value,
+        rows: Vec<Value>,
+        group_members: &[&str],
+    ) -> String {
+        let params = json!({
+            "appid": 730, "strItemName": name, "start": start, "filters": filters,
+            "accessoryFilters": {}, "propertyFilters": {},
+        });
+        let mut queries = vec![
+            json!({"queryKey": ["market_item_search", {
+                "appid": 730, "strItemName": "Other", "start": start,
+                "filters": {}, "accessoryFilters": {}, "propertyFilters": {},
+            }], "state": {"data": {"pages": [{"start": start, "more": false, "listings": []}]}}}),
+            json!({"queryKey": ["market_item_search", params], "state": {"data": {
+                "pageParams": [0], "pages": [{
+                    "start": start, "more": more, "total_count": 937, "listings": rows, "facets": [],
+                }]
+            }}}),
+        ];
+        queries.extend(group_members.iter().map(|hash_name| {
+            json!({
+                "queryKey": ["market", "description", 730, hash_name],
+                "state": {"data": {"market_bucket_group_id": name, "market_hash_name": hash_name}}
+            })
+        }));
+        let ssr = json!({
+            "renderContext": {"queryData": json!({"queries": queries}).to_string()},
+            "loaderData": ["true", &json!({"appid": 730, "listingQuery": params}).to_string()],
+        });
+        format!(
+            r#"<script type="application/json" id="valve-ssr-data" nonce="test">{ssr}</script>"#
+        )
     }
 }
