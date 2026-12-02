@@ -1,5 +1,6 @@
 use std::{
     fs,
+    future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -7,7 +8,10 @@ use std::{
 
 use cs_float_planner::{
     catalog::{Catalog, CatalogResponse},
-    domain::{AnalyzeRequest, AnalyzeResponse, PlanRequest, PlanResponse, plan_reverse},
+    domain::{
+        AnalyzeRequest, AnalyzeResponse, FixtureListing, PlanRequest, PlanResponse, PlannerError,
+        plan_reverse, plan_reverse_unpriced,
+    },
     market::{MarketProvider, MarketStatus},
     regression::{
         ActualContractSubmission, RegressionRecord, RegressionStatus, prepare_regression_record,
@@ -21,12 +25,30 @@ use tauri::{Manager, State};
 use tokio::sync::RwLock;
 
 const DATABASE_FILE: &str = "floatcraft.sqlite3";
+const PLAN_MARKET_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopSettings {
     market_enabled: bool,
     live_market_notice_acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanMarketStatus {
+    Live,
+    Disabled,
+    ConsentRequired,
+    Unavailable,
+    Insufficient,
+}
+
+#[derive(Debug, Serialize)]
+struct DesktopPlanResponse {
+    #[serde(flatten)]
+    plan: PlanResponse,
+    market_status: PlanMarketStatus,
 }
 
 struct LocalStore {
@@ -436,8 +458,8 @@ async fn sync_catalog_now(state: State<'_, DesktopRuntime>) -> Result<SyncStatus
 async fn get_market_status(state: State<'_, DesktopRuntime>) -> Result<MarketStatus, String> {
     let settings = state.store.settings()?;
     let mut status = state.market.status().await;
-    status.enabled = settings.market_enabled && settings.live_market_notice_acknowledged;
-    if !status.enabled {
+    if !settings.market_enabled || !settings.live_market_notice_acknowledged {
+        status.enabled = false;
         status.provider = if settings.market_enabled {
             "waiting_for_notice_acknowledgement".to_owned()
         } else {
@@ -482,48 +504,73 @@ async fn analyze_contract(
 }
 
 #[tauri::command]
+async fn preview_partial_contract(
+    state: State<'_, DesktopRuntime>,
+    request: cs_float_planner::domain::PartialAnalyzeRequest,
+) -> Result<cs_float_planner::domain::PartialAnalyzeResponse, String> {
+    let catalog = state.catalog.read().await;
+    cs_float_planner::domain::preview_partial_contract(&catalog, request)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn plan_contract(
     state: State<'_, DesktopRuntime>,
     request: PlanRequest,
-) -> Result<PlanResponse, String> {
+) -> Result<DesktopPlanResponse, String> {
     let catalog = state.catalog.read().await.clone();
     let settings = state.store.settings()?;
-    let market_warning = if settings.market_enabled && settings.live_market_notice_acknowledged {
-        match tokio::time::timeout(
-            Duration::from_secs(30),
-            state.market.listings_for_plan(&catalog, &request),
-        )
-        .await
-        {
-            Ok(Ok(listings)) => (listings, None),
-            Ok(Err(error)) => (
-                None,
-                Some(format!(
-                    "Steam Market temporarily unavailable ({error}). The plan below is ideal_math and contains no price or listing claim."
-                )),
-            ),
-            Err(_) => (
-                None,
-                Some(
-                    "Steam Market did not answer within the 30-second safety limit. The plan below is ideal_math and contains no price or listing claim."
-                        .to_owned(),
-                ),
-            ),
-        }
-    } else {
-        (None, None)
-    };
-    let planning_catalog = market_warning
-        .0
-        .map(|listings| catalog.with_listings(listings))
-        .unwrap_or(catalog);
-    let mut plan = plan_reverse(&planning_catalog, request).map_err(|error| error.to_string())?;
-    if let Some(warning) = market_warning.1 {
-        plan.message =
-            "Live Steam data is unavailable; a local ideal_math plan is shown.".to_owned();
-        plan.warnings.insert(0, warning);
-    }
-    Ok(plan)
+    plan_with_market(
+        &catalog,
+        &request,
+        &settings,
+        state.market.listings_for_plan(&catalog, &request),
+        PLAN_MARKET_TIMEOUT,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn plan_with_market(
+    catalog: &Catalog,
+    request: &PlanRequest,
+    settings: &DesktopSettings,
+    fetch_listings: impl Future<Output = Result<Option<Vec<FixtureListing>>, PlannerError>>,
+    market_timeout: Duration,
+) -> Result<DesktopPlanResponse, PlannerError> {
+    let mut plan = plan_reverse_unpriced(catalog, request)?;
+    let market_status =
+        if !settings.market_enabled || request.owned_inputs.len() == plan.contract_size {
+            PlanMarketStatus::Disabled
+        } else if !settings.live_market_notice_acknowledged {
+            PlanMarketStatus::ConsentRequired
+        } else {
+            match tokio::time::timeout(market_timeout, fetch_listings).await {
+                Ok(Ok(Some(mut listings))) => {
+                    listings.retain(|listing| {
+                        listing.source == "steam_community_market" && listing.price_cents > 0
+                    });
+                    if !listings.is_empty() {
+                        plan = plan_reverse(&catalog.with_listings(listings), request.clone())?;
+                    }
+                    if plan.pricing_available {
+                        PlanMarketStatus::Live
+                    } else {
+                        PlanMarketStatus::Insufficient
+                    }
+                }
+                Ok(Ok(None)) => PlanMarketStatus::Disabled,
+                Ok(Err(error)) => {
+                    eprintln!("Floatcraft Market lookup failed: {error}");
+                    PlanMarketStatus::Unavailable
+                }
+                Err(_) => PlanMarketStatus::Unavailable,
+            }
+        };
+    Ok(DesktopPlanResponse {
+        plan,
+        market_status,
+    })
 }
 
 #[tauri::command]
@@ -572,6 +619,7 @@ pub fn run() {
             acknowledge_live_market_notice,
             get_regression_status,
             analyze_contract,
+            preview_partial_contract,
             plan_contract,
             record_contract
         ])
@@ -582,6 +630,244 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cs_float_planner::domain::{InputRequest, PlanningPriority, TargetConstraint};
+
+    const TEST_MARKET_TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn market_settings(enabled: bool, acknowledged: bool) -> DesktopSettings {
+        DesktopSettings {
+            market_enabled: enabled,
+            live_market_notice_acknowledged: acknowledged,
+        }
+    }
+
+    fn market_plan_request() -> PlanRequest {
+        PlanRequest {
+            target_skin_id: "awp-dragon-lore".to_owned(),
+            target: TargetConstraint::Exact { value: 0.15 },
+            delta: 0.0001,
+            stattrak: false,
+            owned_inputs: vec![
+                InputRequest {
+                    skin_id: "m4a1s-knight".to_owned(),
+                    float_value: 0.021_428_57,
+                    inspect_link: None,
+                };
+                8
+            ],
+            priority: PlanningPriority::Cheapest,
+            listing_limit: None,
+        }
+    }
+
+    fn market_listing(id: &str) -> FixtureListing {
+        FixtureListing {
+            id: id.to_owned(),
+            skin_id: "m4a1s-knight".to_owned(),
+            float_value: 0.021_428_57,
+            price_cents: 1_234,
+            market_url: format!("https://steamcommunity.com/market/listings/730/{id}"),
+            source: "steam_community_market".to_owned(),
+            inspect_link: Some(format!("steam://inspect/{id}")),
+        }
+    }
+
+    fn assert_unpriced_math(response: &DesktopPlanResponse, market_status: &str) {
+        let json = serde_json::to_value(response).unwrap();
+        assert_eq!(json["market_status"], market_status);
+        assert_eq!(json["pricing_available"], false);
+        let plan = &response.plan;
+        assert_eq!(plan.target_skin.id, "awp-dragon-lore");
+        assert_eq!(plan.target_probability, "100.00%");
+        assert!((plan.predicted_target_float.value - 0.15).abs() <= 0.0001);
+        assert_eq!(plan.total_price_cents, 0);
+        assert_eq!(plan.selected_inputs.len(), 10);
+        for (index, input) in plan.selected_inputs.iter().enumerate() {
+            assert_eq!(input.slot, index + 1);
+            assert_eq!(input.skin_id, "m4a1s-knight");
+            if index < 8 {
+                assert!(input.owned);
+                assert_eq!(input.source, "owned");
+                assert_eq!(input.float_value.value, 0.021_428_57);
+            } else {
+                assert!(!input.owned);
+                assert_eq!(input.source, "ideal_math");
+            }
+            assert!(input.listing_id.is_none());
+            assert!(input.price_cents.is_none());
+            assert!(input.market_url.is_none());
+            assert!(input.inspect_link.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn market_settings_gate_fetches_and_ignore_embedded_prices() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let request = market_plan_request();
+        for (settings, expected) in [
+            (market_settings(false, true), "disabled"),
+            (market_settings(true, false), "consent_required"),
+        ] {
+            let result = plan_with_market(
+                &catalog,
+                &request,
+                &settings,
+                async { panic!("market lookup must require an enabled setting and consent") },
+                TEST_MARKET_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            assert_unpriced_math(&result, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_error_and_timeout_ignore_embedded_prices() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let request = market_plan_request();
+        let settings = market_settings(true, true);
+
+        for (fetch_result, expected) in [
+            (Ok(None), "disabled"),
+            (
+                Err(PlannerError::Catalog(
+                    "test provider diagnostics".to_owned(),
+                )),
+                "unavailable",
+            ),
+        ] {
+            let result = plan_with_market(
+                &catalog,
+                &request,
+                &settings,
+                std::future::ready(fetch_result),
+                TEST_MARKET_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            assert_unpriced_math(&result, expected);
+            let json = serde_json::to_string(&result).unwrap();
+            assert!(!json.contains("test provider diagnostics"));
+        }
+
+        let result = plan_with_market(
+            &catalog,
+            &request,
+            &settings,
+            std::future::pending(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_unpriced_math(&result, "unavailable");
+    }
+
+    #[tokio::test]
+    async fn market_requires_enough_distinct_usable_listings_for_the_missing_slots() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let request = market_plan_request();
+        let settings = market_settings(true, true);
+        let mut invalid_listing = market_listing("out-of-cap");
+        invalid_listing.float_value = 0.9;
+        let mut duplicate_listing = market_listing("first");
+        duplicate_listing.price_cents += 1;
+        let mut unpriced_listing = market_listing("missing-price");
+        unpriced_listing.price_cents = 0;
+        let mut fixture_listing = market_listing("fixture");
+        fixture_listing.source = "fixture".to_owned();
+
+        for listings in [
+            vec![],
+            vec![
+                market_listing("first"),
+                duplicate_listing,
+                invalid_listing,
+                unpriced_listing,
+                fixture_listing,
+            ],
+        ] {
+            let result = plan_with_market(
+                &catalog,
+                &request,
+                &settings,
+                std::future::ready(Ok(Some(listings))),
+                TEST_MARKET_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            assert_unpriced_math(&result, "insufficient");
+        }
+
+        let result = plan_with_market(
+            &catalog,
+            &request,
+            &settings,
+            std::future::ready(Ok(Some(vec![
+                market_listing("first"),
+                market_listing("second"),
+            ]))),
+            TEST_MARKET_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["market_status"], "live");
+        assert_eq!(json["pricing_available"], true);
+        assert_eq!(result.plan.total_price_cents, 2_468);
+        assert!(
+            result.plan.selected_inputs[..8]
+                .iter()
+                .all(|input| input.owned)
+        );
+        for (input, expected_id) in result.plan.selected_inputs[8..]
+            .iter()
+            .zip(["first", "second"])
+        {
+            assert_eq!(input.source, "steam_community_market");
+            assert_eq!(input.listing_id.as_deref(), Some(expected_id));
+            assert_eq!(input.price_cents, Some(1_234));
+            assert!(input.market_url.is_some());
+            assert!(input.inspect_link.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_and_fully_owned_requests_do_not_need_a_market_lookup() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let settings = market_settings(true, true);
+        let mut request = market_plan_request();
+        request.owned_inputs[0].float_value = 0.9;
+
+        let error = plan_with_market(
+            &catalog,
+            &request,
+            &settings,
+            async { panic!("invalid requests must fail before market lookup") },
+            TEST_MARKET_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, PlannerError::Validation(message) if message.contains("outside")));
+
+        request = market_plan_request();
+        request
+            .owned_inputs
+            .resize(10, request.owned_inputs[0].clone());
+        let result = plan_with_market(
+            &catalog,
+            &request,
+            &settings,
+            async { panic!("fully owned contracts need no market listings") },
+            TEST_MARKET_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.market_status, PlanMarketStatus::Disabled);
+        assert!(!result.plan.pricing_available);
+        assert_eq!(result.plan.total_price_cents, 0);
+        assert_eq!(result.plan.selected_inputs.len(), 10);
+        assert!(result.plan.selected_inputs.iter().all(|input| input.owned));
+    }
 
     fn temporary_data_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("floatcraft-{name}-{}", now_epoch()))

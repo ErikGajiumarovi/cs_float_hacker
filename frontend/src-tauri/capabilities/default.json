@@ -6,6 +6,11 @@
   "permissions": [
     "core:default",
     "opener:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "steam://run/730//+csgo_econ_action_preview%20[0-9A-Fa-f]*" }],
+      "deny": [{ "url": "steam://run/730//+csgo_econ_action_preview%20*[!0-9A-Fa-f]*" }]
+    },
     "process:allow-restart",
     "updater:default"
   ]

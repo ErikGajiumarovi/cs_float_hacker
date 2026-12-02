@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -215,6 +215,20 @@ pub struct AnalyzeRequest {
     pub inputs: Vec<InputRequest>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct PartialInputRequest {
+    pub skin_id: String,
+    #[serde(default)]
+    pub float_value: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PartialAnalyzeRequest {
+    #[serde(default)]
+    pub stattrak: bool,
+    pub inputs: Vec<Option<PartialInputRequest>>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InputAnalysis {
     pub slot: usize,
@@ -249,11 +263,50 @@ pub struct AnalyzeResponse {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PartialOutcomeAnalysis {
+    pub skin_id: String,
+    pub skin_name: String,
+    pub collection_name: String,
+    pub known_inputs_from_collection: usize,
+    /// Bounds across all eligible choices for the unselected slots.
+    pub probability_min: f32,
+    pub probability_max: f32,
+    pub predicted_float_min: Float32Value,
+    pub predicted_float_max: Float32Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PartialAnalyzeResponse {
+    pub input_rarity: Rarity,
+    pub selected_slots: usize,
+    pub floats_specified: usize,
+    pub remaining_float_slots: usize,
+    pub outcomes: Vec<PartialOutcomeAnalysis>,
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedInput<'a> {
     skin: &'a Skin,
     float_value: f32,
     inspect_link_supplied: bool,
+}
+
+fn resolve_input_skin<'a>(
+    catalog: &'a Catalog,
+    skin_id: &str,
+    stattrak: bool,
+) -> Result<&'a Skin, PlannerError> {
+    let skin = catalog
+        .skin(skin_id)
+        .ok_or_else(|| PlannerError::Validation(format!("unknown skin_id: {skin_id}")))?;
+    if stattrak && !skin.stattrak_supported {
+        return Err(PlannerError::Validation(format!(
+            "{} has no StatTrak variant in the catalog",
+            skin.name
+        )));
+    }
+    Ok(skin)
 }
 
 fn resolve_inputs<'a>(
@@ -264,15 +317,7 @@ fn resolve_inputs<'a>(
     request
         .iter()
         .map(|input| {
-            let skin = catalog.skin(&input.skin_id).ok_or_else(|| {
-                PlannerError::Validation(format!("unknown skin_id: {}", input.skin_id))
-            })?;
-            if stattrak && !skin.stattrak_supported {
-                return Err(PlannerError::Validation(format!(
-                    "{} has no StatTrak variant in the catalog",
-                    skin.name
-                )));
-            }
+            let skin = resolve_input_skin(catalog, &input.skin_id, stattrak)?;
             adjusted_float(input.float_value, skin)?;
             Ok(ResolvedInput {
                 skin,
@@ -281,6 +326,147 @@ fn resolve_inputs<'a>(
             })
         })
         .collect()
+}
+
+struct CollectionOutcome<'a> {
+    skin: &'a Skin,
+    collection_inputs: usize,
+    pool_size: usize,
+}
+
+fn contract_outcomes<'a>(
+    catalog: &'a Catalog,
+    collection_counts: BTreeMap<&str, usize>,
+    output_rarity: Rarity,
+    stattrak: bool,
+) -> Result<Vec<CollectionOutcome<'a>>, PlannerError> {
+    let mut outcomes = Vec::new();
+    for (collection_id, count) in collection_counts {
+        let mut possible = catalog.outcomes_for_collection(collection_id, output_rarity);
+        possible.retain(|skin| !stattrak || skin.stattrak_supported);
+        let pool_size = possible.len();
+        if pool_size == 0 {
+            return Err(PlannerError::Validation(format!(
+                "collection {collection_id} has no {:?} outcome for this trade-up",
+                output_rarity
+            )));
+        }
+        for skin in possible {
+            outcomes.push(CollectionOutcome {
+                skin,
+                collection_inputs: count,
+                pool_size,
+            });
+        }
+    }
+    outcomes.sort_unstable_by(|left, right| left.skin.id.cmp(&right.skin.id));
+    Ok(outcomes)
+}
+
+fn outcome_probability(collection_inputs: usize, total_inputs: usize, outcomes: usize) -> f32 {
+    (collection_inputs as f32 / total_inputs as f32) / outcomes as f32
+}
+
+/// Previews the float and probability bounds for a partially filled 10-item
+/// contract. An unknown float spans the adjusted-float interval [0, 1].
+pub fn preview_partial_contract(
+    catalog: &Catalog,
+    mut request: PartialAnalyzeRequest,
+) -> Result<PartialAnalyzeResponse, PlannerError> {
+    const CONTRACT_SIZE: usize = 10;
+    if request.inputs.len() > CONTRACT_SIZE {
+        return Err(PlannerError::Validation(
+            "a preview accepts at most 10 contract slots".to_owned(),
+        ));
+    }
+    request.inputs.resize_with(CONTRACT_SIZE, || None);
+
+    let mut first_skin = None;
+    let mut min_sum = 0.0_f32;
+    let mut max_sum = 0.0_f32;
+    let mut floats_specified = 0;
+    let mut collection_counts = BTreeMap::<&str, usize>::new();
+    for input in &request.inputs {
+        let adjusted = if let Some(input) = input {
+            let skin = resolve_input_skin(catalog, &input.skin_id, request.stattrak)?;
+            let adjusted = input
+                .float_value
+                .map(|value| adjusted_float(value, skin))
+                .transpose()?;
+            if first_skin.get_or_insert(skin).rarity != skin.rarity {
+                return Err(PlannerError::Validation(
+                    "all selected contract inputs must have the same rarity".to_owned(),
+                ));
+            }
+            *collection_counts
+                .entry(skin.collection_id.as_str())
+                .or_default() += 1;
+            adjusted
+        } else {
+            None
+        };
+        floats_specified += usize::from(adjusted.is_some());
+        min_sum = f32_add(min_sum, adjusted.unwrap_or(0.0));
+        max_sum = f32_add(max_sum, adjusted.unwrap_or(1.0));
+    }
+    let Some(first_skin) = first_skin else {
+        return Err(PlannerError::Validation(
+            "choose at least one contract input for a preview".to_owned(),
+        ));
+    };
+    let input_rarity = first_skin.rarity;
+    let output_rarity = input_rarity.next().ok_or_else(|| {
+        PlannerError::Validation(
+            "this input rarity has no standard 10-item trade-up tier".to_owned(),
+        )
+    })?;
+
+    let selected_slots = collection_counts.values().sum::<usize>();
+    let remaining_skin_slots = CONTRACT_SIZE - selected_slots;
+    let min_average = f32_div(min_sum, CONTRACT_SIZE as f32);
+    let max_average = f32_div(max_sum, CONTRACT_SIZE as f32);
+    let single_collection = remaining_skin_slots > 0
+        && collection_counts.len() == 1
+        && !catalog.has_other_trade_up_collection(first_skin, output_rarity, request.stattrak);
+
+    let outcomes = contract_outcomes(catalog, collection_counts, output_rarity, request.stattrak)?;
+    Ok(PartialAnalyzeResponse {
+        input_rarity,
+        selected_slots,
+        floats_specified,
+        remaining_float_slots: CONTRACT_SIZE - floats_specified,
+        outcomes: outcomes
+            .into_iter()
+            .map(|outcome| {
+                let skin = outcome.skin;
+                let known_inputs_from_collection = outcome.collection_inputs;
+                let max_collection_inputs = known_inputs_from_collection + remaining_skin_slots;
+                let min_collection_inputs = if single_collection {
+                    max_collection_inputs
+                } else {
+                    known_inputs_from_collection
+                };
+                PartialOutcomeAnalysis {
+                    skin_id: skin.id.clone(),
+                    skin_name: skin.name.clone(),
+                    collection_name: skin.collection_name.clone(),
+                    known_inputs_from_collection,
+                    probability_min: outcome_probability(
+                        min_collection_inputs,
+                        CONTRACT_SIZE,
+                        outcome.pool_size,
+                    ),
+                    probability_max: outcome_probability(
+                        max_collection_inputs,
+                        CONTRACT_SIZE,
+                        outcome.pool_size,
+                    ),
+                    predicted_float_min: Float32Value::new(output_float(min_average, skin)),
+                    predicted_float_max: Float32Value::new(output_float(max_average, skin)),
+                }
+            })
+            .collect(),
+    })
 }
 
 pub fn analyze_contract(
@@ -327,48 +513,32 @@ pub fn analyze_contract(
         .collect::<Result<_, _>>()?;
     let average = average_adjusted(adjusted.iter().copied(), inputs.len());
 
-    let mut collection_counts = BTreeMap::<String, usize>::new();
+    let mut collection_counts = BTreeMap::<&str, usize>::new();
     for input in &inputs {
         *collection_counts
-            .entry(input.skin.collection_id.clone())
+            .entry(input.skin.collection_id.as_str())
             .or_default() += 1;
     }
 
-    let mut outcomes = BTreeMap::<String, (usize, &Skin)>::new();
-    for (collection_id, count) in collection_counts {
-        let possible = catalog.outcomes_for_collection(&collection_id, output_rarity);
-        if possible.is_empty() {
-            return Err(PlannerError::Validation(format!(
-                "collection {collection_id} has no {:?} outcome for this trade-up",
-                output_rarity
-            )));
-        }
-        for skin in possible {
-            let entry = outcomes.entry(skin.id.clone()).or_insert((0, skin));
-            entry.0 += count;
-        }
-    }
-
-    let analyzed_outcomes = outcomes
-        .into_values()
-        .map(|(inputs_from_collection, skin)| {
-            let collection_outcome_count = catalog
-                .outcomes_for_collection(&skin.collection_id, output_rarity)
-                .len();
-            let probability = (inputs_from_collection as f32 / inputs.len() as f32)
-                / collection_outcome_count as f32;
-            let predicted = output_float(average, skin);
-            OutcomeAnalysis {
-                skin_id: skin.id.clone(),
-                skin_name: skin.name.clone(),
-                collection_name: skin.collection_name.clone(),
-                probability,
-                probability_percent: format!("{:.2}%", probability * 100.0),
-                predicted_float: Float32Value::new(predicted),
-                wear: wear_info(predicted),
-            }
-        })
-        .collect();
+    let analyzed_outcomes =
+        contract_outcomes(catalog, collection_counts, output_rarity, request.stattrak)?
+            .into_iter()
+            .map(|outcome| {
+                let skin = outcome.skin;
+                let probability =
+                    outcome_probability(outcome.collection_inputs, inputs.len(), outcome.pool_size);
+                let predicted = output_float(average, skin);
+                OutcomeAnalysis {
+                    skin_id: skin.id.clone(),
+                    skin_name: skin.name.clone(),
+                    collection_name: skin.collection_name.clone(),
+                    probability,
+                    probability_percent: format!("{:.2}%", probability * 100.0),
+                    predicted_float: Float32Value::new(predicted),
+                    wear: wear_info(predicted),
+                }
+            })
+            .collect();
 
     Ok(AnalyzeResponse {
         valid: true,
@@ -466,8 +636,6 @@ pub struct PlanRequest {
     #[serde(default)]
     pub owned_inputs: Vec<InputRequest>,
     #[serde(default)]
-    pub budget_cents: Option<u64>,
-    #[serde(default)]
     pub priority: PlanningPriority,
     #[serde(default)]
     pub listing_limit: Option<usize>,
@@ -549,18 +717,18 @@ fn better_choice(
     if candidate.within_target != current.within_target {
         return candidate.within_target;
     }
-    let candidate_budget_key = candidate.total_price_cents;
-    let current_budget_key = current.total_price_cents;
+    let candidate_price_key = candidate.total_price_cents;
+    let current_price_key = current.total_price_cents;
     match priority {
         PlanningPriority::Cheapest => {
             if candidate.within_target && current.within_target {
-                (candidate_budget_key, candidate.distance) < (current_budget_key, current.distance)
+                (candidate_price_key, candidate.distance) < (current_price_key, current.distance)
             } else {
-                (candidate.distance, candidate_budget_key) < (current.distance, current_budget_key)
+                (candidate.distance, candidate_price_key) < (current.distance, current_price_key)
             }
         }
         PlanningPriority::Closest => {
-            (candidate.distance, candidate_budget_key) < (current.distance, current_budget_key)
+            (candidate.distance, candidate_price_key) < (current.distance, current_price_key)
         }
     }
 }
@@ -574,7 +742,6 @@ fn search_combinations<'a>(
     acceptable_low: f32,
     acceptable_high: f32,
     target_center: f32,
-    budget_cents: Option<u64>,
     priority: &PlanningPriority,
     start: usize,
     selected: &mut Vec<&'a Candidate<'a>>,
@@ -585,9 +752,6 @@ fn search_combinations<'a>(
             .iter()
             .map(|candidate| candidate.listing.price_cents)
             .sum();
-        if budget_cents.is_some_and(|budget| total_price_cents > budget) {
-            return;
-        }
         let adjusted_values = owned
             .iter()
             .map(|input| {
@@ -620,7 +784,6 @@ fn search_combinations<'a>(
             acceptable_low,
             acceptable_high,
             target_center,
-            budget_cents,
             priority,
             index + 1,
             selected,
@@ -640,7 +803,6 @@ fn search_combinations_beam<'a>(
     acceptable_low: f32,
     acceptable_high: f32,
     target_center: f32,
-    budget_cents: Option<u64>,
     priority: &PlanningPriority,
 ) -> Option<ChosenPlan<'a>> {
     let owned_sum = owned.iter().fold(0.0_f32, |sum, input| {
@@ -668,9 +830,6 @@ fn search_combinations_beam<'a>(
                     let total_price_cents = state
                         .total_price_cents
                         .checked_add(candidate.listing.price_cents)?;
-                    if budget_cents.is_some_and(|budget| total_price_cents > budget) {
-                        return None;
-                    }
                     let mut chosen = state.candidates.clone();
                     chosen.push(candidate);
                     Some(BeamState {
@@ -743,6 +902,22 @@ fn prune_beam_level(
 }
 
 pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanResponse, PlannerError> {
+    plan_reverse_with_pricing(catalog, &request, true)
+}
+
+/// Uses catalog float bounds and the owned inputs to construct a mathematical plan.
+pub fn plan_reverse_unpriced(
+    catalog: &Catalog,
+    request: &PlanRequest,
+) -> Result<PlanResponse, PlannerError> {
+    plan_reverse_with_pricing(catalog, request, false)
+}
+
+fn plan_reverse_with_pricing(
+    catalog: &Catalog,
+    request: &PlanRequest,
+    use_listings: bool,
+) -> Result<PlanResponse, PlannerError> {
     let target = catalog.skin(&request.target_skin_id).ok_or_else(|| {
         PlannerError::Validation(format!(
             "unknown target_skin_id: {}",
@@ -765,7 +940,7 @@ pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanRespo
             .target
             .requested_bounds(request.delta, target.min_float, target.max_float)?;
     let target_adjusted = adjusted_float(target_center, target)?;
-    let candidate_input_skins = catalog.input_skins_for_target(target);
+    let candidate_input_skins = catalog.input_skins_for_variant(target, request.stattrak);
     if candidate_input_skins.is_empty() {
         return Err(PlannerError::Validation(format!(
             "no {:?} inputs are known for {}",
@@ -797,26 +972,31 @@ pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanRespo
     // The limit is per input skin: a marketplace provider may deliberately
     // collect a broad pool for every valid trade-up path.  Applying this as a
     // global cap would silently discard all but the cheapest skin's candidates.
-    let listing_limit = request.listing_limit.unwrap_or(200).clamp(1, 200);
-    let raw_listings = catalog.fixture_listings_for_skins(&valid_input_ids, listing_limit);
+    let raw_listings = if use_listings && required > 0 {
+        let listing_limit = request.listing_limit.unwrap_or(200).clamp(1, 200);
+        catalog.fixture_listings_for_skins(&valid_input_ids, listing_limit)
+    } else {
+        Vec::new()
+    };
+    let mut seen_listing_ids = HashSet::new();
     let candidates = raw_listings
         .iter()
         .filter_map(|listing| {
             let skin = catalog.skin(&listing.skin_id)?;
-            if request.stattrak && !skin.stattrak_supported {
-                return None;
-            }
-            Some(Candidate {
-                listing,
-                skin,
-                adjusted: adjusted_float(listing.float_value, skin).ok()?,
-            })
+            let adjusted = adjusted_float(listing.float_value, skin).ok()?;
+            seen_listing_ids
+                .insert(listing.id.as_str())
+                .then_some(Candidate {
+                    listing,
+                    skin,
+                    adjusted,
+                })
         })
         .collect::<Vec<_>>();
-    if candidates.is_empty() && required > 0 {
+    if required == 0 || candidates.len() < required {
         return ideal_reverse_plan(
             catalog,
-            &request,
+            request,
             target,
             &candidate_input_skins,
             &owned,
@@ -825,13 +1005,6 @@ pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanRespo
             acceptable_high,
             target_center,
         );
-    }
-    if required > candidates.len() {
-        return Err(PlannerError::Validation(format!(
-            "only {} usable fixture listings are available for {} missing slots",
-            candidates.len(),
-            required
-        )));
     }
     let (best, optimizer) = if candidates.len() <= 28 {
         let mut selected = Vec::with_capacity(required);
@@ -844,7 +1017,6 @@ pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanRespo
             acceptable_low,
             acceptable_high,
             target_center,
-            request.budget_cents,
             &request.priority,
             0,
             &mut selected,
@@ -865,7 +1037,6 @@ pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanRespo
                 acceptable_low,
                 acceptable_high,
                 target_center,
-                request.budget_cents,
                 &request.priority,
             ),
             format!(
@@ -877,7 +1048,7 @@ pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanRespo
     };
     let Some(best) = best else {
         return Err(PlannerError::Validation(
-            "no candidate combination is within the supplied budget".to_owned(),
+            "no candidate combination could be selected".to_owned(),
         ));
     };
 
@@ -1009,6 +1180,61 @@ pub fn plan_reverse(catalog: &Catalog, request: PlanRequest) -> Result<PlanRespo
     })
 }
 
+// The raw float is rounded before it is normalized again. With a fixed
+// prefix, the forward result is monotonic in the last slot's raw float.
+fn refine_last_float(
+    seed: f32,
+    input_skin: &Skin,
+    prefix_sum: f32,
+    target: &Skin,
+    objective: f32,
+    acceptable: std::ops::RangeInclusive<f32>,
+) -> Result<f32, PlannerError> {
+    let predict = |raw| -> Result<f32, PlannerError> {
+        let sum = f32_add(prefix_sum, adjusted_float(raw, input_skin)?);
+        Ok(output_float(f32_div(sum, 10.0), target))
+    };
+    let initial = predict(seed)?;
+    if initial == objective {
+        return Ok(seed);
+    }
+    let (mut low, mut high) = if initial < objective {
+        (seed, input_skin.max_float)
+    } else {
+        (input_skin.min_float, seed)
+    };
+    loop {
+        let mid = low.midpoint(high);
+        if mid == low || mid == high {
+            break;
+        }
+        let predicted = predict(mid)?;
+        if predicted == objective {
+            return Ok(mid);
+        } else if predicted < objective {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let rank = |predicted: f32| {
+        (
+            !acceptable.contains(&predicted),
+            (predicted - objective).abs(),
+        )
+    };
+    let mut best = seed;
+    let mut best_rank = rank(initial);
+    for raw in [low, high] {
+        let candidate_rank = rank(predict(raw)?);
+        if candidate_rank < best_rank {
+            best = raw;
+            best_rank = candidate_rank;
+        }
+    }
+    Ok(best)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ideal_reverse_plan(
     catalog: &Catalog,
@@ -1022,31 +1248,58 @@ fn ideal_reverse_plan(
     target_center: f32,
 ) -> Result<PlanResponse, PlannerError> {
     let required = 10 - owned.len();
-    let input_skin = candidate_input_skins
-        .iter()
-        .copied()
-        .find(|skin| !request.stattrak || skin.stattrak_supported)
-        .ok_or_else(|| {
-            PlannerError::Validation("no StatTrak-compatible inputs exist for this path".to_owned())
-        })?;
-    let owned_sum = owned.iter().fold(0.0_f32, |sum, input| {
-        f32_add(
-            sum,
-            adjusted_float(input.float_value, input.skin).expect("validated owned item"),
-        )
-    });
-    let ideal_adjusted = f32_div(
-        f32_sub(f32_mul(target_adjusted, 10.0), owned_sum),
-        required as f32,
-    );
-    let bounded_adjusted = ideal_adjusted.clamp(0.0, 1.0);
-    let ideal_float = output_float(bounded_adjusted, input_skin);
     let mut resolved_inputs = request.owned_inputs.clone();
-    resolved_inputs.extend((0..required).map(|_| InputRequest {
-        skin_id: input_skin.id.clone(),
-        float_value: ideal_float,
-        inspect_link: None,
-    }));
+    let mut generated_listings = Vec::with_capacity(required);
+    if required > 0 {
+        let input_skin = candidate_input_skins[0];
+        let owned_sum = owned.iter().fold(0.0_f32, |sum, input| {
+            f32_add(
+                sum,
+                adjusted_float(input.float_value, input.skin).expect("validated owned item"),
+            )
+        });
+        let ideal_adjusted = f32_div(
+            f32_sub(f32_mul(target_adjusted, 10.0), owned_sum),
+            required as f32,
+        );
+        let ideal_float = output_float(ideal_adjusted.clamp(0.0, 1.0), input_skin)
+            .clamp(input_skin.min_float, input_skin.max_float);
+        let mut prefix_sum = owned_sum;
+        for index in 0..required {
+            let raw = if index + 1 == required {
+                refine_last_float(
+                    ideal_float,
+                    input_skin,
+                    prefix_sum,
+                    target,
+                    target_center,
+                    acceptable_low..=acceptable_high,
+                )?
+            } else {
+                ideal_float
+            };
+            let adjusted = adjusted_float(raw, input_skin)?;
+            prefix_sum = f32_add(prefix_sum, adjusted);
+            resolved_inputs.push(InputRequest {
+                skin_id: input_skin.id.clone(),
+                float_value: raw,
+                inspect_link: None,
+            });
+            generated_listings.push(PlannedListing {
+                slot: owned.len() + index + 1,
+                listing_id: None,
+                source: "ideal_math".to_owned(),
+                skin_id: input_skin.id.clone(),
+                skin_name: input_skin.name.clone(),
+                float_value: Float32Value::new(raw),
+                adjusted_float: Float32Value::new(adjusted),
+                price_cents: None,
+                market_url: None,
+                inspect_link: None,
+                owned: false,
+            });
+        }
+    }
     let analysis = analyze_contract(
         catalog,
         AnalyzeRequest {
@@ -1090,27 +1343,15 @@ fn ideal_reverse_plan(
             inspect_link: None,
             owned: true,
         });
-    let generated_listings = (0..required).map(|index| PlannedListing {
-        slot: owned.len() + index + 1,
-        listing_id: None,
-        source: "ideal_math".to_owned(),
-        skin_id: input_skin.id.clone(),
-        skin_name: input_skin.name.clone(),
-        float_value: Float32Value::new(ideal_float),
-        adjusted_float: Float32Value::new(bounded_adjusted),
-        price_cents: None,
-        market_url: None,
-        inspect_link: None,
-        owned: false,
-    });
-
     Ok(PlanResponse {
         status: status.to_owned(),
-        message: if within_target {
-            "Построен идеальный математический контракт; реальные лоты для его покупки ещё не подключены.".to_owned()
+        message: if required == 0 {
+            "Рассчитан контракт из ваших предметов."
+        } else if within_target {
+            "Построен математический контракт."
         } else {
-            "С текущими owned-предметами цель недостижима: показан ближайший математический контракт.".to_owned()
-        },
+            "Показан ближайший математический контракт."
+        }.to_owned(),
         target_skin: target.clone(),
         target_adjusted: Float32Value::new(target_adjusted),
         acceptable_output_range: [
@@ -1127,10 +1368,8 @@ fn ideal_reverse_plan(
         target_distance: Float32Value::new(f32_abs(f32_sub(predicted, target_center))),
         target_wear: target_outcome.wear.clone(),
         all_outcomes: analysis.outcomes,
-        optimizer: "analytical float32 construction; no purchasable listing provider is configured".to_owned(),
+        optimizer: "analytical float32 calculation".to_owned(),
         warnings: vec![
-            "Слоты ideal_math задают требуемые exact float, а не существующие рыночные предметы.".to_owned(),
-            "Подключите provider, который возвращает конкретный listing, inspect payload и exact float, чтобы оптимизировать цену и выдать ссылки на покупку.".to_owned(),
             "delta применяется к результату; все промежуточные операции выполняются как последовательные float32.".to_owned(),
         ],
     })
@@ -1155,6 +1394,357 @@ mod tests {
         assert_eq!(output.to_bits(), 0.07_f32.to_bits());
         assert_eq!(wear_info(output).name, "Minimal Wear");
         assert!(wear_info(output).near_boundary);
+    }
+
+    #[test]
+    fn partial_preview_exposes_possible_outcomes_and_an_honest_float_range() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: false,
+                inputs: vec![Some(PartialInputRequest {
+                    skin_id: "m4a1s-knight".to_owned(),
+                    float_value: None,
+                })],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(preview.selected_slots, 1);
+        assert_eq!(preview.floats_specified, 0);
+        assert_eq!(preview.remaining_float_slots, 10);
+        let dragon_lore = preview
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.skin_id == "awp-dragon-lore")
+            .unwrap();
+        assert_eq!(dragon_lore.predicted_float_min.value, 0.0);
+        assert_eq!(dragon_lore.predicted_float_max.value, 0.7);
+        assert_eq!(dragon_lore.probability_min, 0.1);
+        assert_eq!(dragon_lore.probability_max, 1.0);
+    }
+
+    #[test]
+    fn partial_preview_tightens_odds_as_skins_are_selected_without_floats() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let knight = Some(PartialInputRequest {
+            skin_id: "m4a1s-knight".into(),
+            float_value: Some(0.001),
+        });
+        let cartel = Some(PartialInputRequest {
+            skin_id: "ak47-cartel".into(),
+            float_value: None,
+        });
+        let mut request = PartialAnalyzeRequest {
+            stattrak: false,
+            inputs: std::iter::repeat_n(knight, 6)
+                .chain(std::iter::repeat_n(cartel.clone(), 3))
+                .collect(),
+        };
+
+        let preview = preview_partial_contract(&catalog, request.clone()).unwrap();
+        assert_eq!(preview.selected_slots, 9);
+        assert_eq!(preview.floats_specified, 6);
+        assert_eq!(preview.remaining_float_slots, 4);
+        assert_eq!(preview.outcomes.len(), 3);
+        for outcome in &preview.outcomes {
+            let expected = match outcome.skin_id.as_str() {
+                "awp-dragon-lore" => (6, 0.60, 0.70),
+                "awp-mano-war" | "galil-chatterbox" => (3, 0.15, 0.20),
+                id => panic!("unexpected outcome {id}"),
+            };
+            assert_eq!(
+                (
+                    outcome.known_inputs_from_collection,
+                    outcome.probability_min,
+                    outcome.probability_max,
+                ),
+                expected
+            );
+        }
+
+        request.inputs.push(cartel);
+        let filled = preview_partial_contract(&catalog, request).unwrap();
+        assert_eq!(filled.selected_slots, 10);
+        assert_eq!(filled.floats_specified, 6);
+        assert_eq!(filled.remaining_float_slots, 4);
+        for (outcome, previous) in filled.outcomes.iter().zip(preview.outcomes) {
+            let expected = if outcome.skin_id == "awp-dragon-lore" {
+                0.60
+            } else {
+                0.20
+            };
+            assert_eq!(outcome.probability_min, expected);
+            assert_eq!(outcome.probability_max, expected);
+            assert_eq!(
+                outcome.predicted_float_min.bits,
+                previous.predicted_float_min.bits
+            );
+            assert_eq!(
+                outcome.predicted_float_max.bits,
+                previous.predicted_float_max.bits
+            );
+        }
+    }
+
+    #[test]
+    fn complete_preview_matches_exact_outcome_bits() {
+        let embedded = Catalog::load_embedded().unwrap();
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(&embedded.to_persisted_json().unwrap()).unwrap();
+        let mut third_chroma_outcome = embedded.skin("galil-chatterbox").unwrap().clone();
+        third_chroma_outcome.id = "third-chroma-outcome".into();
+        fixture["skins"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(third_chroma_outcome).unwrap());
+        let catalog = Catalog::from_persisted_json(&fixture.to_string()).unwrap();
+        let inputs: Vec<_> = (0..10)
+            .map(|slot| InputRequest {
+                skin_id: if slot == 5 {
+                    "m4a1s-knight"
+                } else {
+                    "ak47-cartel"
+                }
+                .into(),
+                float_value: 0.001 * (slot + 1) as f32,
+                inspect_link: None,
+            })
+            .collect();
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: false,
+                inputs: inputs
+                    .iter()
+                    .map(|input| {
+                        Some(PartialInputRequest {
+                            skin_id: input.skin_id.clone(),
+                            float_value: Some(input.float_value),
+                        })
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+        let exact = analyze_contract(
+            &catalog,
+            AnalyzeRequest {
+                contract_size: 10,
+                stattrak: false,
+                inputs,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(preview.floats_specified, 10);
+        assert_eq!(preview.remaining_float_slots, 0);
+        assert_eq!(exact.outcomes.len(), 4);
+        assert_eq!(preview.outcomes.len(), exact.outcomes.len());
+        for (partial, exact) in preview.outcomes.iter().zip(exact.outcomes) {
+            assert_eq!(partial.skin_id, exact.skin_id);
+            if exact.skin_id != "awp-dragon-lore" {
+                // Dividing the collection's 9/10 share by 3 rounds one ULP below 9/30.
+                assert_eq!(exact.probability.to_bits(), 0x3e99_9999);
+            }
+            assert_eq!(
+                partial.probability_min.to_bits(),
+                exact.probability.to_bits()
+            );
+            assert_eq!(
+                partial.probability_max.to_bits(),
+                exact.probability.to_bits()
+            );
+            assert_eq!(partial.predicted_float_min.bits, exact.predicted_float.bits);
+            assert_eq!(partial.predicted_float_max.bits, exact.predicted_float.bits);
+        }
+    }
+
+    #[test]
+    fn sparse_preview_maximum_matches_exact_slot_order() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let knight = "m4a1s-knight";
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: false,
+                inputs: std::iter::repeat_n(None, 7)
+                    .chain(std::iter::repeat_n(
+                        Some(PartialInputRequest {
+                            skin_id: knight.into(),
+                            float_value: Some(0.001),
+                        }),
+                        3,
+                    ))
+                    .collect(),
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.selected_slots, 3);
+        assert_eq!(preview.floats_specified, 3);
+        assert_eq!(preview.remaining_float_slots, 7);
+        assert_eq!(preview.outcomes[0].skin_id, "awp-dragon-lore");
+        assert_eq!(preview.outcomes[0].predicted_float_max.bits, 0x3efb_f489);
+
+        let exact = analyze_contract(
+            &catalog,
+            AnalyzeRequest {
+                contract_size: 10,
+                stattrak: false,
+                inputs: (0..10)
+                    .map(|slot| InputRequest {
+                        skin_id: knight.into(),
+                        float_value: if slot < 7 { 0.1 } else { 0.001 },
+                        inspect_link: None,
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            preview.outcomes[0].predicted_float_max.bits,
+            exact.outcomes[0].predicted_float.bits
+        );
+    }
+
+    #[test]
+    fn partial_preview_accepts_compact_and_nullable_json_slots() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let preview = |json| {
+            let request = serde_json::from_str(json).unwrap();
+            let response = preview_partial_contract(&catalog, request).unwrap();
+            serde_json::to_value(response).unwrap()
+        };
+
+        let compact = preview(r#"{"inputs":[{"skin_id":"m4a1s-knight","float_value":0.001}]}"#);
+        let padded = preview(
+            r#"{"inputs":[{"skin_id":"m4a1s-knight","float_value":0.001},null,null,null,null,null,null,null,null,null]}"#,
+        );
+        assert_eq!(compact, padded);
+
+        let sparse: PartialAnalyzeRequest = serde_json::from_str(
+            r#"{"inputs":[null,{"skin_id":"m4a1s-knight","float_value":0.001},null,{"skin_id":"ak47-cartel"}]}"#,
+        )
+        .unwrap();
+        assert!(sparse.inputs[0].is_none());
+        assert_eq!(sparse.inputs[1].as_ref().unwrap().float_value, Some(0.001));
+        assert!(sparse.inputs[2].is_none());
+        assert!(sparse.inputs[3].as_ref().unwrap().float_value.is_none());
+
+        assert!(serde_json::from_str::<PartialAnalyzeRequest>(r#"{"inputs":[17]}"#).is_err());
+    }
+
+    #[test]
+    fn partial_preview_rejects_invalid_requests() {
+        let catalog = Catalog::load_embedded().unwrap();
+        for (json, expected) in [
+            (r#"{"inputs":[]}"#, "at least one"),
+            (r#"{"inputs":[null,null]}"#, "at least one"),
+            (
+                r#"{"inputs":[{"skin_id":"m4a1s-knight"},null,null,null,null,null,null,null,null,null,null]}"#,
+                "at most 10",
+            ),
+            (r#"{"inputs":[{"skin_id":"missing"}]}"#, "unknown skin_id"),
+            (
+                r#"{"inputs":[null,{"skin_id":"m4a1s-knight","float_value":0.2}]}"#,
+                "outside",
+            ),
+            (
+                r#"{"inputs":[{"skin_id":"m4a1s-knight"},null,{"skin_id":"awp-dragon-lore"}]}"#,
+                "same rarity",
+            ),
+            (
+                r#"{"stattrak":true,"inputs":[{"skin_id":"m4a1s-knight"}]}"#,
+                "has no StatTrak",
+            ),
+            (
+                r#"{"inputs":[{"skin_id":"awp-dragon-lore"}]}"#,
+                "no standard 10-item trade-up tier",
+            ),
+        ] {
+            let request = serde_json::from_str(json).unwrap();
+            let error = preview_partial_contract(&catalog, request).unwrap_err();
+            assert!(
+                matches!(error, PlannerError::Validation(message) if message.contains(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn stattrak_excludes_normal_only_outcomes_from_preview_and_exact_odds() {
+        let embedded = Catalog::load_embedded().unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_str(&embedded.to_persisted_json().unwrap()).unwrap();
+        for skin in data["skins"].as_array_mut().unwrap() {
+            // One other collection has a StatTrak input, but no StatTrak output.
+            // Chroma has two outputs, only one of which supports this variant here.
+            skin["stattrak_supported"] = serde_json::json!(matches!(
+                skin["id"].as_str().unwrap(),
+                "m4a1s-knight" | "ak47-cartel" | "galil-chatterbox"
+            ));
+        }
+        let catalog = Catalog::from_persisted_json(&data.to_string()).unwrap();
+        let input = PartialInputRequest {
+            skin_id: "ak47-cartel".into(),
+            float_value: None,
+        };
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: true,
+                inputs: vec![Some(input)],
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.outcomes.len(), 1);
+        let outcome = &preview.outcomes[0];
+        assert_eq!(outcome.skin_id, "galil-chatterbox");
+        assert_eq!(
+            (outcome.probability_min, outcome.probability_max),
+            (1.0, 1.0)
+        );
+        let exact = analyze_contract(
+            &catalog,
+            AnalyzeRequest {
+                contract_size: 10,
+                stattrak: true,
+                inputs: vec![
+                    InputRequest {
+                        skin_id: "ak47-cartel".into(),
+                        float_value: 0.14,
+                        inspect_link: None
+                    };
+                    10
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(exact.outcomes.len(), 1);
+        assert_eq!(exact.outcomes[0].probability, 1.0);
+    }
+
+    #[test]
+    fn partial_preview_has_exact_odds_when_only_one_collection_is_eligible() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let preview = preview_partial_contract(
+            &catalog,
+            PartialAnalyzeRequest {
+                stattrak: true,
+                inputs: vec![Some(PartialInputRequest {
+                    skin_id: "ak47-cartel".into(),
+                    float_value: None,
+                })],
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.selected_slots, 1);
+        assert_eq!(preview.outcomes.len(), 2);
+        for outcome in preview.outcomes {
+            assert_eq!(outcome.known_inputs_from_collection, 1);
+            assert_eq!(outcome.probability_min, 0.5);
+            assert_eq!(outcome.probability_max, 0.5);
+        }
     }
 
     #[test]
@@ -1254,7 +1844,6 @@ mod tests {
                         inspect_link: None,
                     })
                     .collect(),
-                budget_cents: None,
                 priority: PlanningPriority::Cheapest,
                 listing_limit: None,
             },
@@ -1271,12 +1860,76 @@ mod tests {
         );
         assert_eq!(plan.status, "within_tolerance");
         assert_eq!(plan.target_probability, "100.00%");
+        assert!(plan.pricing_available);
+        assert!(plan.total_price_cents > 0);
+        assert!(
+            plan.selected_inputs[5..]
+                .iter()
+                .all(|input| input.source == "fixture")
+        );
+    }
+
+    #[test]
+    fn unpriced_maximum_keeps_the_in_range_side_of_a_rounding_gap() {
+        let snapshot = br#"[
+          {"id":"fennec","name":"Fennec Fox","min_float":0.0,"max_float":0.8,"rarity":{"id":"rarity_legendary_weapon"},"stattrak":false,"collections":[{"id":"mirage","name":"Mirage"}]},
+          {"id":"hydra","name":"Desert Hydra","min_float":0.0,"max_float":0.6,"rarity":{"id":"rarity_ancient_weapon"},"stattrak":false,"collections":[{"id":"mirage","name":"Mirage"}]}
+        ]"#;
+        let catalog = Catalog::from_upstream_snapshot(snapshot, "test", "now".into()).unwrap();
+        let request: PlanRequest = serde_json::from_value(serde_json::json!({
+            "target_skin_id": "mirage/hydra", "target": { "mode": "maximum", "value": 0.00194 },
+            "delta": 0.0
+        }))
+        .unwrap();
+        let plan = plan_reverse_unpriced(&catalog, &request).unwrap();
+        assert_eq!(plan.status, "within_tolerance");
+        assert!(plan.predicted_target_float.value <= 0.00194_f32);
+    }
+
+    #[test]
+    fn unpriced_stattrak_plan_hits_reachable_exact_float_after_rounding() {
+        let catalog = Catalog::load_embedded().unwrap();
+        let request: PlanRequest = serde_json::from_value(serde_json::json!({
+            "target_skin_id": "awp-mano-war", "target": { "mode": "exact", "value": 0.17 },
+            "stattrak": true, "delta": 0.0
+        }))
+        .unwrap();
+        let plan = plan_reverse_unpriced(&catalog, &request).unwrap();
+        assert_eq!(plan.status, "exact");
+        assert_eq!(plan.predicted_target_float.bits, 0.17_f32.to_bits());
+        let inputs = plan
+            .selected_inputs
+            .iter()
+            .map(|slot| InputRequest {
+                skin_id: slot.skin_id.clone(),
+                float_value: slot.float_value.value,
+                inspect_link: None,
+            })
+            .collect();
+        let checked = analyze_contract(
+            &catalog,
+            AnalyzeRequest {
+                contract_size: 10,
+                stattrak: true,
+                inputs,
+            },
+        )
+        .unwrap();
+        let target = checked
+            .outcomes
+            .iter()
+            .find(|row| row.skin_id == request.target_skin_id)
+            .unwrap();
+        assert_eq!(
+            target.predicted_float.bits,
+            plan.predicted_target_float.bits
+        );
     }
 
     #[test]
     fn full_catalog_without_listings_returns_an_ideal_math_contract() {
         let snapshot = br#"[
-          {"id":"classified","name":"Input","min_float":0.0,"max_float":1.0,"rarity":{"id":"rarity_legendary_weapon"},"stattrak":true,"collections":[{"id":"collection-test","name":"Test"}]},
+          {"id":"classified","name":"Input","min_float":0.09,"max_float":0.66,"rarity":{"id":"rarity_legendary_weapon"},"stattrak":true,"collections":[{"id":"collection-test","name":"Test"}]},
           {"id":"covert","name":"Target","min_float":0.06,"max_float":0.8,"rarity":{"id":"rarity_ancient_weapon"},"stattrak":true,"collections":[{"id":"collection-test","name":"Test"}]}
         ]"#;
         let catalog = Catalog::from_upstream_snapshot(snapshot, "test", "now".to_owned()).unwrap();
@@ -1284,11 +1937,10 @@ mod tests {
             &catalog,
             PlanRequest {
                 target_skin_id: "collection-test/covert".into(),
-                target: TargetConstraint::Exact { value: 0.15 },
+                target: TargetConstraint::Exact { value: 0.8 },
                 delta: 0.0001,
                 stattrak: false,
                 owned_inputs: Vec::new(),
-                budget_cents: None,
                 priority: PlanningPriority::Cheapest,
                 listing_limit: None,
             },
@@ -1298,7 +1950,7 @@ mod tests {
         assert!(
             plan.selected_inputs
                 .iter()
-                .all(|input| input.source == "ideal_math")
+                .all(|input| input.source == "ideal_math" && input.float_value.value == 0.66)
         );
         assert!(!plan.pricing_available);
         assert_eq!(plan.status, "exact");
@@ -1327,7 +1979,6 @@ mod tests {
                 delta: 0.0001,
                 stattrak: false,
                 owned_inputs: Vec::new(),
-                budget_cents: None,
                 priority: PlanningPriority::Cheapest,
                 listing_limit: Some(200),
             },
