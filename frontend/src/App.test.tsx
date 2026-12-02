@@ -137,10 +137,10 @@ const unconfirmedPlan = {
   selected_inputs: plan.selected_inputs.map(input => ({ ...input, owned: false })),
 }
 
-const openSimulatorName = /У меня есть предметы/i
+const openSimulatorName = 'Симулятор'
 const partialHeading = 'Что уже может выпасть'
-const fullResult = 'Средний adjusted float:'
-const submitPlanName = 'Подобрать предметы →'
+const fullResult = 'Средний нормализованный float:'
+const submitPlanName = 'Подобрать предметы'
 const openPlanName = 'Открыть в симуляторе'
 
 function mockBackend(analyze = async () => simulation, activeCatalog = catalog, planResponse = plan) {
@@ -208,7 +208,7 @@ describe('customer interface', () => {
     mockBackend()
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: /Добавить предмет/ }))
-    const field = screen.getByLabelText('Float owned item 1')
+    const field = screen.getByLabelText('Float своего предмета 1')
     fireEvent.change(field, { target: { value: '  ' } })
     fireEvent.click(screen.getByRole('button', { name: submitPlanName }))
     expect(screen.getByRole('alert')).toHaveTextContent('слоте 1')
@@ -260,7 +260,7 @@ describe('customer interface', () => {
       throw new Error(command)
     })
     render(<App />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Подобрать предметы →' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Подобрать предметы' }))
     expect(await screen.findByText(explanation)).toBeInTheDocument()
     expect(screen.queryAllByRole('link', { name: /Открыть/ })).toHaveLength(priced ? 10 : 0)
     const cost = screen.getByText('Цена недостающих').parentElement
@@ -270,13 +270,77 @@ describe('customer interface', () => {
   it('keeps developer implementation details out of the planner', async () => {
     render(<App />)
 
-    expect(await screen.findByRole('heading', { name: 'Что хотите получить?' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Подобрать предметы →' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Подбор контракта' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Подобрать предметы' })).toBeInTheDocument()
     expect(screen.queryByText(/Native Rust/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/IEEE-754/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/reverse trade-up planner/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/catalog snapshot/i)).not.toBeInTheDocument()
     expect(screen.queryByText('Набор фактических контрактов')).not.toBeInTheDocument()
+  })
+
+  it('searches eligible targets by name and collection and submits a keyboard selection', async () => {
+    const dragon = { ...outputSkin, name: 'AWP | Dragon Lore', collection_name: 'Cobblestone Collection' }
+    const elite = { ...stattrakTarget, name: 'AK-47 | Élite Build', collection_name: 'Chroma Collection' }
+    const searchCatalog = { ...catalog, skins: [
+      ...catalog.skins.filter(skin => skin.id !== outputSkin.id), dragon, stattrakInput, elite,
+    ] }
+    mockBackend(undefined, searchCatalog)
+    render(<App />)
+    const search = await screen.findByRole('combobox', { name: 'Целевой скин' })
+
+    fireEvent.focus(search)
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    const firstOption = screen.getByRole('option', { name: /AK-47 \| Élite Build/ })
+    expect(search).toHaveAttribute('aria-activedescendant', firstOption.id)
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: /Dragon Lore/ }).id)
+
+    fireEvent.change(search, { target: { value: 'AWP lore' } })
+    expect(within(screen.getByRole('listbox')).getAllByRole('option')).toHaveLength(1)
+    fireEvent.change(search, { target: { value: 'ak47 elite' } })
+    expect(within(screen.getByRole('listbox')).getAllByRole('option')).toHaveLength(1)
+    expect(screen.getByRole('option', { name: /AK-47 \| Élite Build/ })).toBeInTheDocument()
+    fireEvent.change(search, { target: { value: 'chroma' } })
+    expect(within(screen.getByRole('listbox')).getAllByRole('option')).toHaveLength(1)
+    fireEvent.blur(search)
+    expect(search).toHaveValue('chroma')
+    expect(screen.getByText(/Выберите скин из списка/)).toBeInTheDocument()
+    const submit = screen.getByRole('button', { name: submitPlanName }) as HTMLButtonElement
+    expect(submit).toBeDisabled()
+    fireEvent.submit(submit.form!)
+    expect(invokeMock).not.toHaveBeenCalledWith('plan_contract', expect.anything())
+
+    fireEvent.focus(search)
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+    expect(search).toHaveValue(elite.name)
+    expect(invokeMock).not.toHaveBeenCalledWith('plan_contract', expect.anything())
+
+    fireEvent.click(screen.getByRole('button', { name: submitPlanName }))
+    await screen.findByRole('button', { name: openPlanName })
+    expect(invokeMock).toHaveBeenCalledWith('plan_contract', expect.objectContaining({
+      request: expect.objectContaining({ target_skin_id: elite.id }),
+    }))
+  })
+
+  it('clears and cancels a search without disturbing a computed plan', async () => {
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: submitPlanName }))
+    const openPlan = await screen.findByRole('button', { name: openPlanName })
+    const search = screen.getByRole('combobox', { name: 'Целевой скин' })
+
+    fireEvent.change(search, { target: { value: 'missing skin' } })
+    expect(screen.getByText(/Совпадений нет/)).toBeInTheDocument()
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(openPlan).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Очистить запрос' }))
+    expect(screen.getByRole('option', { name: /Output/ })).toBeInTheDocument()
+    fireEvent.keyDown(search, { key: 'Escape' })
+
+    expect(search).toHaveValue(outputSkin.name)
+    expect(search).toHaveAttribute('aria-expanded', 'false')
+    expect(openPlan).toBeInTheDocument()
   })
 
   it('offers only inputs whose collection has an outcome at the next rarity', async () => {
@@ -294,24 +358,28 @@ describe('customer interface', () => {
     mockBackend(undefined, variantCatalog, stattrakPlan)
     render(<App />)
     const submit = await screen.findByRole('button', { name: submitPlanName })
-    const target = screen.getByLabelText('Целевой skin')
+    const target = () => screen.getByRole('combobox', { name: 'Целевой скин' })
     const addOwned = screen.getByRole('button', { name: '+ Добавить предмет' })
-    expect(target).toHaveValue(outputSkin.id)
+    expect(target()).toHaveValue(outputSkin.name)
     expect(screen.getByRole('option', { name: 'StatTrak™' })).toBeEnabled()
 
     fireEvent.click(addOwned)
-    fireEvent.change(screen.getByLabelText('Float owned item 1'), { target: { value: '0.12' } })
+    fireEvent.change(screen.getByLabelText('Float своего предмета 1'), { target: { value: '0.12' } })
     selectVariant('stattrak')
-    expect(target).toHaveValue(stattrakTarget.id)
-    expect(within(target).getAllByRole('option')).toHaveLength(1)
-    expect(screen.queryByLabelText('Float owned item 1')).not.toBeInTheDocument()
+    expect(target()).toHaveValue(stattrakTarget.name)
+    fireEvent.focus(target())
+    const targets = screen.getByRole('listbox', { name: 'Доступные целевые скины' })
+    expect(within(targets).getAllByRole('option')).toHaveLength(1)
+    expect(within(targets).getByRole('option', { name: /Supported target/i })).toBeInTheDocument()
+    fireEvent.keyDown(target(), { key: 'Escape' })
+    expect(screen.queryByLabelText('Float своего предмета 1')).not.toBeInTheDocument()
     expect(screen.getByText('Предметы из других коллекций или другого типа сохранены.')).toBeInTheDocument()
 
     fireEvent.click(addOwned)
     const owned = screen.getByLabelText('Уже есть предмет 1')
     expect(owned).toHaveValue(stattrakInput.id)
     expect(within(owned).getAllByRole('option')).toHaveLength(1)
-    fireEvent.change(screen.getByLabelText('Float owned item 1'), { target: { value: '0.16' } })
+    fireEvent.change(screen.getByLabelText('Float своего предмета 1'), { target: { value: '0.16' } })
     fireEvent.click(submit)
     await screen.findByRole('button', { name: openPlanName })
     expect(invokeMock).toHaveBeenCalledWith('plan_contract', {
@@ -326,12 +394,12 @@ describe('customer interface', () => {
     })
 
     selectVariant('normal')
-    expect(target).toHaveValue(outputSkin.id)
+    expect(target()).toHaveValue(outputSkin.name)
     expect(screen.getByLabelText('Уже есть предмет 1')).toHaveValue(inputSkin.id)
-    expect(screen.getByLabelText('Float owned item 1')).toHaveValue('0.12')
+    expect(screen.getByLabelText('Float своего предмета 1')).toHaveValue('0.12')
     expect(screen.queryByRole('button', { name: openPlanName })).not.toBeInTheDocument()
     selectVariant('stattrak')
-    expect(screen.getByLabelText('Float owned item 1')).toHaveValue('0.16')
+    expect(screen.getByLabelText('Float своего предмета 1')).toHaveValue('0.16')
   })
 
   it('previews StatTrak inputs with compatible outcomes and restores the normal inventory on return', async () => {
@@ -436,7 +504,7 @@ describe('customer interface', () => {
 
       if (change === 'edit') enterFloat(10, '0.25')
       if (change === 'reset') fireEvent.click(screen.getByRole('button', { name: 'Начать другой контракт' }))
-      if (change === 'mode change') fireEvent.click(screen.getByRole('button', { name: /Хочу получить/i }))
+      if (change === 'mode change') fireEvent.click(screen.getByRole('button', { name: 'Подбор' }))
       if (change === 'variant change') selectVariant('stattrak')
 
       await act(async () => { settle() })
@@ -452,10 +520,10 @@ describe('customer interface', () => {
 
   it('plans with a maximum float and rechecks the original ten slots in the simulator', async () => {
     render(<App />)
-    const submit = await screen.findByRole('button', { name: 'Подобрать предметы →' })
+    const submit = await screen.findByRole('button', { name: 'Подобрать предметы' })
     expect(screen.getByRole('option', { name: 'Не выше' })).toHaveValue('maximum')
     expect(screen.queryByLabelText(/бюджет/i)).not.toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText('Target float'), { target: { value: '0.2' } })
+    fireEvent.change(screen.getByLabelText('Целевой float'), { target: { value: '0.2' } })
     fireEvent.change(screen.getByLabelText('Тип цели'), { target: { value: 'maximum' } })
     fireEvent.click(submit)
 
@@ -527,7 +595,7 @@ describe('customer interface', () => {
       if (status === 'error') oldRequest.reject(new Error(staleError))
       else oldRequest.resolve(status === 'live' ? livePlan : unconfirmedPlan)
     })
-    expect(screen.getByText(stattrakTarget.name)).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: stattrakTarget.name })).toBeInTheDocument()
     expect(screen.queryByText(/подтвердите доступ к Steam Market|Цены выбранных лотов|\$9\.99/)).not.toBeInTheDocument()
     expect(screen.queryByText(staleError)).not.toBeInTheDocument()
   })
@@ -542,7 +610,7 @@ describe('customer interface', () => {
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: submitPlanName }))
     if (change === 'goal') {
-      fireEvent.change(screen.getByLabelText('Target float'), { target: { value: '0.25' } })
+      fireEvent.change(screen.getByLabelText('Целевой float'), { target: { value: '0.25' } })
     } else {
       fireEvent.click(screen.getByRole('button', { name: '+ Добавить предмет' }))
     }
@@ -567,9 +635,10 @@ describe('customer interface', () => {
       throw new Error(command)
     })
     render(<App />)
-    const acknowledge = await screen.findByRole('button', { name: 'Понимаю, включить live Market' })
-    fireEvent.click(screen.getByRole('button', { name: submitPlanName }))
+    fireEvent.click(await screen.findByRole('button', { name: submitPlanName }))
     expect(await screen.findByText(/подтвердите доступ к Steam Market/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Настройки Steam Market' }))
+    const acknowledge = screen.getByRole('button', { name: 'Понимаю, включить live Market' })
 
     fireEvent.click(acknowledge)
     expect(screen.queryByText(/подтвердите доступ к Steam Market/)).not.toBeInTheDocument()

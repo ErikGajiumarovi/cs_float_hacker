@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { backend, isTauri } from './backend'
 import { AppUpdate, checkForUpdate } from './updates'
+import { TargetSearch } from './TargetSearch'
 
 type Rarity = 'consumer' | 'industrial' | 'mil_spec' | 'restricted' | 'classified' | 'covert' | 'extraordinary'
 
@@ -190,26 +191,22 @@ function OutcomeTable({ outcomes }: { outcomes: Outcome[] }) {
   return <div className="table-wrap">
     <table>
       <thead>
-        <tr><th>Исход</th><th>Шанс</th><th>Прогноз float</th><th>Состояние</th><th>Ближайшая граница</th></tr>
+        <tr><th>Исход</th><th>Шанс</th><th>Прогноз float</th><th>Износ</th></tr>
       </thead>
       <tbody>
         {outcomes.map((outcome) => <tr key={outcome.skin_id}>
           <td><strong>{outcome.skin_name}</strong><span className="subtle">{outcome.collection_name}</span></td>
           <td>{outcome.probability_percent}</td>
           <td><FloatValue value={outcome.predicted_float} /></td>
-          <td>{outcome.wear.name}</td>
-          <td className={outcome.wear.near_boundary ? 'boundary-alert' : ''}>
-            {outcome.wear.near_boundary ? '⚠ ' : ''}<FloatValue value={outcome.wear.distance_to_nearest_boundary} /> до <FloatValue value={outcome.wear.nearest_boundary} />
+          <td>{outcome.wear.name}
+            <span className={outcome.wear.near_boundary ? 'subtle boundary-alert' : 'subtle'}>
+              {outcome.wear.near_boundary ? '⚠ ' : ''}<FloatValue value={outcome.wear.distance_to_nearest_boundary} /> до <FloatValue value={outcome.wear.nearest_boundary} />
+            </span>
           </td>
         </tr>)}
       </tbody>
     </table>
   </div>
-}
-
-function planSummary(status: string, hasMarketPrices: boolean) {
-  if (status === 'closest') return 'Показан ближайший вариант к заданному float.'
-  return hasMarketPrices ? 'Найден набор лотов под вашу цель.' : 'Расчётный контракт попадает в заданный диапазон.'
 }
 
 function errorMessage(problem: unknown, fallback: string) {
@@ -253,6 +250,7 @@ export default function App() {
   const [appMode, setAppMode] = useState<AppMode>('plan')
   const [plannerVariant, setPlannerVariant] = useState<Variant>('normal')
   const [targetSkinIds, setTargetSkinIds] = useState<Partial<Record<Variant, string>>>({})
+  const [targetQuery, setTargetQuery] = useState<string | null>(null)
   const [targetMode, setTargetMode] = useState<TargetMode>('exact')
   const [targetValue, setTargetValue] = useState('0.150000')
   const [rangeMin, setRangeMin] = useState('0.149500')
@@ -262,6 +260,7 @@ export default function App() {
   const [ownedDrafts, setOwnedDrafts] = useState<Record<Variant, Record<string, OwnedInput[]>>>({ normal: {}, stattrak: {} })
   const [planRequest, setPlanRequest] = useState<PlanRequestState | null>(null)
   const planVersion = useRef(0)
+  const marketPanel = useRef<HTMLDetailsElement>(null)
   const [simulationVariant, setSimulationVariant] = useState<Variant>('normal')
   const [simulationDrafts, setSimulationDrafts] = useState<Record<Variant, OwnedInput[]>>(() => ({
     normal: blankSimulationInputs(), stattrak: blankSimulationInputs(),
@@ -286,6 +285,14 @@ export default function App() {
     if (!isTauri) return
     void backend.settings<DesktopSettings>().then(setSettings).catch(() => undefined)
     void checkForUpdate().then(setAvailableUpdate).catch(() => undefined)
+
+    function dismissMarketPanel(event: PointerEvent) {
+      const panel = marketPanel.current
+      if (panel?.open && event.target instanceof Node && !panel.contains(event.target)) panel.open = false
+    }
+
+    window.addEventListener('pointerdown', dismissMarketPanel)
+    return () => window.removeEventListener('pointerdown', dismissMarketPanel)
   }, [])
 
   const choices = useMemo(() => ({
@@ -296,6 +303,7 @@ export default function App() {
   const target = targetChoices.find(skin => skin.id === targetSkinIds[plannerVariant])
     ?? targetChoices.find(skin => skin.id === 'awp-dragon-lore')
     ?? targetChoices[0]
+  const unconfirmedTarget = Boolean(targetQuery?.trim())
   const inputChoices = choices[plannerVariant].inputs.filter(skin => skin.collection_id === target?.collection_id && skin.rarity === 'classified')
   const ownedInputs = target ? ownedDrafts[plannerVariant][target.collection_id] ?? [] : []
   const hasOwnedDraft = Object.values(ownedDrafts).some(drafts => Object.values(drafts).some(inputs => inputs.length > 0))
@@ -318,6 +326,7 @@ export default function App() {
     ? simulationSkinChoices.filter(skin => skin.rarity === simulationRarity)
     : simulationSkinChoices, [simulationRarity, simulationSkinChoices])
   const filledSlots = simulationInputs.filter(input => input.skinId && hasFiniteFloat(input.floatValue)).length
+  const selectedSlots = simulationInputs.filter(input => input.skinId).length
   const simulationReady = filledSlots === 10
   const invalidSlot = simulationInputs.findIndex(input => input.skinId && input.floatValue.trim() && !hasFiniteFloat(input.floatValue))
   const currentInventory = inventoryResult?.inputs === simulationInputs && inventoryResult.variant === simulationVariant ? inventoryResult : null
@@ -328,6 +337,18 @@ export default function App() {
   function invalidatePlan() {
     planVersion.current += 1
     setPlanRequest(null)
+  }
+
+  function selectTarget(id: string) {
+    if (id === target?.id) return
+    invalidatePlan()
+    setTargetSkinIds(current => ({ ...current, [plannerVariant]: id }))
+  }
+
+  function revealMarketSettings() {
+    if (!marketPanel.current) return
+    marketPanel.current.open = true
+    marketPanel.current.querySelector('summary')?.focus()
   }
 
   function editOwnedInputs(edit: (inputs: OwnedInput[]) => OwnedInput[]) {
@@ -385,7 +406,7 @@ export default function App() {
 
   async function requestPlan(event: FormEvent) {
     event.preventDefault()
-    if (!target || updatingMarketSettings || planning) return
+    if (!target || unconfirmedTarget || updatingMarketSettings || planning) return
     const version = ++planVersion.current
     const invalidOwned = ownedInputs.findIndex(input => !hasFiniteFloat(input.floatValue))
     if (invalidOwned >= 0) {
@@ -474,159 +495,245 @@ export default function App() {
   const allOwned = plan?.selected_inputs.length === 10 && plan.selected_inputs.every(input => input.owned)
   const hasMarketPrices = plan?.market_status === 'live' && plan.pricing_available
 
-  return <main>
-    {isTauri && settings && <section className="container desktop-banner">
-      <label className="market-toggle"><input type="checkbox" checked={settings.marketEnabled} disabled={updatingMarketSettings} onChange={event => {
-        const enabled = event.target.checked
-        void updateMarketSettings(() => backend.setMarketEnabled<DesktopSettings>(enabled))
-      }} /> Получать live-лоты Steam Market</label>
-      {settings.marketEnabled && !settings.liveMarketNoticeAcknowledged && <div className="market-disclosure">
-        <p><strong>Перед первым запросом:</strong> приложение использует публичные предложения Steam Market для подбора предметов. Доступность и цены могут меняться.</p>
-        <button className="secondary" type="button" disabled={updatingMarketSettings} onClick={() => void updateMarketSettings(backend.acknowledgeLiveMarketNotice<DesktopSettings>)}>Понимаю, включить live Market</button>
-      </div>}
-      {marketSettingsError && <p role="alert">{marketSettingsError}</p>}
-    </section>}
-
-    {isTauri && availableUpdate && <section className="container desktop-banner update-banner">
-      <div><strong>Доступна Floatcraft {availableUpdate.version}</strong>{availableUpdate.body && <p>{availableUpdate.body}</p>}</div>
-      <button className="primary" type="button" disabled={installingUpdate} onClick={() => void installUpdate()}>{installingUpdate ? 'Устанавливаю…' : 'Скачать и перезапустить'}</button>
-    </section>}
-
-    {error && <section className="container error"><strong>Расчёт остановлен:</strong> {error}</section>}
-
-    <section className="container mode-switch" aria-label="Режим работы">
-      <button className={appMode === 'plan' ? 'mode-button active' : 'mode-button'} type="button" onClick={() => setAppMode('plan')}>
-        <strong>Хочу получить</strong><span>Подобрать предметы для покупки</span>
-      </button>
-      <button className={appMode === 'simulate' ? 'mode-button active' : 'mode-button'} type="button" onClick={() => setAppMode('simulate')}>
-        <strong>У меня есть предметы</strong><span>Симулировать контракт</span>
-      </button>
-    </section>
-
-    {appMode === 'plan' && <>
-    {planError && <section className="container error" role="alert">{planError}</section>}
-    <section className="container workspace">
-      <form className="planner card" onChange={invalidatePlan} onSubmit={requestPlan}>
-        <div className="section-heading"><div><h2>Что хотите получить?</h2></div><span className="tag">Контракт из 10 предметов</span></div>
-        <div className="planner-layout">
-          <div className="planner-target">
-            <label>Целевой skin
-              <select value={target?.id ?? ''} disabled={!target} onChange={event => {
-                const id = event.target.value
-                setTargetSkinIds(current => ({ ...current, [plannerVariant]: id }))
-              }}>
-                {!target && <option value="">Нет доступных целей</option>}
-                {targetChoices.map(skin => <option key={skin.id} value={skin.id}>{skin.name} · {skin.collection_name}</option>)}
-              </select>
+  return <>
+    <header className="app-bar">
+      <div className="container app-bar-inner">
+        <strong className="wordmark"><span className="brand-mark" aria-hidden="true" />Floatcraft</strong>
+        <nav className="mode-switch" aria-label="Режим работы">
+          <button type="button" aria-pressed={appMode === 'plan'} onClick={() => setAppMode('plan')}>Подбор</button>
+          <button type="button" aria-pressed={appMode === 'simulate'} onClick={() => setAppMode('simulate')}>Симулятор</button>
+        </nav>
+        {isTauri && settings && <details className="market-menu" ref={marketPanel} onKeyDown={event => {
+          if (event.key !== 'Escape' || !event.currentTarget.open) return
+          event.preventDefault()
+          event.currentTarget.open = false
+          event.currentTarget.querySelector('summary')?.focus()
+        }}>
+          <summary>
+            <span className={settings.marketEnabled && settings.liveMarketNoticeAcknowledged ? 'market-dot live' : 'market-dot'} aria-hidden="true" />
+            <span>Steam Market</span>
+            <small>{settings.marketEnabled
+              ? settings.liveMarketNoticeAcknowledged ? 'Включён' : 'Нужно подтверждение'
+              : 'Выключен'}</small>
+          </summary>
+          <div className="market-panel">
+            <label className="market-toggle">
+              <input type="checkbox" checked={settings.marketEnabled} disabled={updatingMarketSettings} onChange={event => {
+                const enabled = event.target.checked
+                void updateMarketSettings(() => backend.setMarketEnabled<DesktopSettings>(enabled))
+              }} /> Получать live-лоты Steam Market
             </label>
-            {target && <div className="cap-row"><span>Cap</span><span className="mono">{target.min_float.toFixed(9)}</span> — <span className="mono">{target.max_float.toFixed(9)}</span><span>· {rarityLabel[target.rarity]}</span></div>}
+            {settings.marketEnabled && !settings.liveMarketNoticeAcknowledged && <>
+              <p>Приложение подбирает предметы по публичным лотам Steam Market. Наличие и цены могут меняться.</p>
+              <button className="secondary" type="button" disabled={updatingMarketSettings}
+                onClick={() => void updateMarketSettings(backend.acknowledgeLiveMarketNotice<DesktopSettings>)}>Понимаю, включить live Market</button>
+            </>}
+            {marketSettingsError && <p className="inline-error" role="alert">{marketSettingsError}</p>}
+          </div>
+        </details>}
+      </div>
+    </header>
 
-            <div className="form-grid three">
+    <main className="container page">
+      {isTauri && availableUpdate && <section className="update-banner">
+        <div><strong>Доступна Floatcraft {availableUpdate.version}</strong>{availableUpdate.body && <p>{availableUpdate.body}</p>}</div>
+        <button className="secondary" type="button" disabled={installingUpdate}
+          onClick={() => void installUpdate()}>{installingUpdate ? 'Устанавливаю…' : 'Скачать и перезапустить'}</button>
+      </section>}
+
+      {error && <p className="inline-error" role="alert">{error}</p>}
+
+      {appMode === 'plan' && <div className="workspace">
+        <form className="panel planner" onSubmit={requestPlan}>
+          <h1>Подбор контракта</h1>
+          <TargetSearch key={plannerVariant} skins={targetChoices} selected={target} query={targetQuery}
+            onQueryChange={setTargetQuery} onSelect={selectTarget} />
+          {target && <div className="target-details">
+            <div className="target-collection">
+              <span>{target.collection_name}</span>
+              <span><span className="rarity-dot covert" aria-hidden="true" />{rarityLabel[target.rarity]}</span>
+            </div>
+            <div className="cap-row"><span>Float скина</span><span className="mono">{target.min_float.toFixed(9)} – {target.max_float.toFixed(9)}</span></div>
+            <div className="float-track" aria-hidden="true">
+              <span style={{ left: `${target.min_float * 100}%`, width: `${(target.max_float - target.min_float) * 100}%` }} />
+            </div>
+          </div>}
+
+          <div className="planner-fields" onChange={invalidatePlan}>
+            <div className="form-grid two">
+              <VariantField value={plannerVariant} stattrakAvailable={choices.stattrak.targets.length > 0} onChange={variant => {
+                setPlannerVariant(variant)
+                setTargetQuery(null)
+              }} />
               <label>Тип цели
                 <select value={targetMode} onChange={event => setTargetMode(event.target.value as TargetMode)}>
-                  <option value="exact">Точное значение</option>
+                  <option value="exact">Точно</option>
                   <option value="maximum">Не выше</option>
                   <option value="range">Диапазон</option>
                 </select>
               </label>
-              {targetMode === 'range' ? <>
-                <label>Min float<input inputMode="decimal" value={rangeMin} onChange={event => setRangeMin(event.target.value)} /></label>
-                <label>Max float<input inputMode="decimal" value={rangeMax} onChange={event => setRangeMax(event.target.value)} /></label>
-              </> : <label>Target float<input inputMode="decimal" value={targetValue} onChange={event => setTargetValue(event.target.value)} /></label>}
-              <label>δ результата<input inputMode="decimal" value={delta} onChange={event => setDelta(event.target.value)} /></label>
             </div>
-
-            <div className="form-grid two lower-fields">
-              <VariantField value={plannerVariant} stattrakAvailable={choices.stattrak.targets.length > 0} onChange={setPlannerVariant} />
-              <label>Приоритет
-                <select value={priority} onChange={event => setPriority(event.target.value as 'cheapest' | 'closest')}>
-                  <option value="cheapest">Самый дешёвый в цели</option>
-                  <option value="closest">Самый близкий float</option>
-                </select>
-              </label>
-            </div>
+            {targetMode === 'range' ? <div className="form-grid two">
+              <label>Float от<input inputMode="decimal" value={rangeMin} onChange={event => setRangeMin(event.target.value)} /></label>
+              <label>Float до<input inputMode="decimal" value={rangeMax} onChange={event => setRangeMax(event.target.value)} /></label>
+            </div> : <label>Целевой float<input inputMode="decimal" value={targetValue} onChange={event => setTargetValue(event.target.value)} /></label>}
+            <details className="advanced">
+              <summary>Допуск и приоритет</summary>
+              <div className="form-grid two">
+                <label>Допуск float<input inputMode="decimal" value={delta} onChange={event => setDelta(event.target.value)} /></label>
+                <label>Приоритет
+                  <select value={priority} onChange={event => setPriority(event.target.value as 'cheapest' | 'closest')}>
+                    <option value="cheapest">Низкая цена</option>
+                    <option value="closest">Ближе к float</option>
+                  </select>
+                </label>
+              </div>
+            </details>
           </div>
-          <div className="planner-owned">
-            <div className="section-heading compact"><div><h3>Уже есть {ownedInputs.length} / 10</h3></div><button type="button" className="text-button" onClick={addOwned} disabled={!inputChoices.length || ownedInputs.length >= 10}>+ Добавить предмет</button></div>
-            {ownedInputs.length === 0 ? <p className="empty">{hasOwnedDraft ? 'Предметы из других коллекций или другого типа сохранены.' : 'Можно оставить пустым или добавить свои предметы.'}</p> : <div className="owned-list">
+
+          <section className="planner-owned" aria-label="Мои предметы">
+            <div className="section-heading">
+              <h2>Мои предметы <span className="slot-count">{ownedInputs.length}/10</span></h2>
+              <button type="button" className="text-button" onClick={addOwned} disabled={!inputChoices.length || ownedInputs.length >= 10}>+ Добавить предмет</button>
+            </div>
+            {ownedInputs.length === 0 && hasOwnedDraft && <p className="subtle">Предметы из других коллекций или другого типа сохранены.</p>}
+            {ownedInputs.length > 0 && <div className="owned-list" onChange={invalidatePlan}>
               {ownedInputs.map((input, index) => <div className="owned-row" key={index}>
                 <span className="slot">{index + 1}</span>
-                <select aria-label={`Уже есть предмет ${index + 1}`} value={input.skinId} onChange={event => updateOwned(index, { skinId: event.target.value })}>
+                <select aria-label={`Уже есть предмет ${index + 1}`} value={input.skinId}
+                  onChange={event => updateOwned(index, { skinId: event.target.value })}>
                   {inputChoices.map(skin => <option value={skin.id} key={skin.id}>{skin.name}</option>)}
                 </select>
-                <input aria-label={`Float owned item ${index + 1}`} inputMode="decimal" value={input.floatValue} onChange={event => updateOwned(index, { floatValue: event.target.value })} />
+                <input aria-label={`Float своего предмета ${index + 1}`} inputMode="decimal" value={input.floatValue}
+                  onChange={event => updateOwned(index, { floatValue: event.target.value })} />
                 <button type="button" className="icon-button" onClick={() => removeOwned(index)} aria-label="Удалить предмет">×</button>
               </div>)}
             </div>}
+          </section>
+
+          {unconfirmedTarget && <p className="target-confirm" role="status">Выберите скин из списка или отмените поиск клавишей Esc.</p>}
+          <button className="primary" type="submit" disabled={planning || updatingMarketSettings || !target || unconfirmedTarget}>
+            {planning ? 'Подбираю комбинацию…' : 'Подобрать предметы'}
+          </button>
+        </form>
+
+        <section className="panel result-panel" aria-labelledby="plan-results">
+          <div className="section-heading">
+            <h2 id="plan-results">Результат подбора</h2>
+            {plan && <span className={`result-status ${plan.status}`}>{plan.status === 'closest' ? 'Ближайший вариант' : 'Подходит'}</span>}
           </div>
-        </div>
-        <button className="primary" disabled={planning || updatingMarketSettings || !target}>{planning ? 'Подбираю комбинацию…' : 'Подобрать предметы →'}</button>
-      </form>
+          {planning && <div className="empty-state" role="status"><span className="orbit" aria-hidden="true" />Проверяем варианты контракта…</div>}
+          {planError && <p className="inline-error" role="alert">{planError}</p>}
+          {!planRequest && <div className="empty-state"><p>Задайте float и нажмите «Подобрать предметы».</p></div>}
+          {plan && <>
+            <div className="result-intro">
+              <h3>{plan.target_skin?.name ?? target?.name}</h3>
+              <p role="status">
+                {allOwned ? 'Все десять предметов уже у вас.' : marketExplanation[plan.market_status]}
+              </p>
+              {!allOwned && plan.market_status === 'consent_required' && isTauri && settings &&
+                <button type="button" className="text-button" onClick={revealMarketSettings}>Настройки Steam Market</button>}
+            </div>
+            <div className="metric-grid">
+              <div className="metric"><span>Прогноз float</span><strong><FloatValue value={plan.predicted_target_float} /></strong><small>{plan.target_wear.name}</small></div>
+              <div className="metric"><span>Шанс получить скин</span><strong>{plan.target_probability}</strong></div>
+              <div className="metric"><span>Цена недостающих</span><strong>{allOwned ? money(0) : hasMarketPrices ? money(plan.total_price_cents) : '—'}</strong></div>
+            </div>
 
-    </section>
+            <div className="section-heading result-items-heading">
+              <div>
+                <h3>Состав контракта</h3>
+                <span className="subtle">Допустимый float <FloatValue value={plan.acceptable_output_range[0]} /> – <FloatValue value={plan.acceptable_output_range[1]} /></span>
+              </div>
+              <button type="button" className="secondary" onClick={openPlanInSimulator}>Открыть в симуляторе</button>
+            </div>
+            <div className="table-wrap"><table>
+              <thead><tr><th>№</th><th>Предмет</th><th>Float</th><th>Цена</th><th>Лот</th></tr></thead>
+              <tbody>{plan.selected_inputs.map(input => <tr key={`${input.slot}-${input.listing_id ?? 'owned'}`}>
+                <td className="slot-number">{input.slot}</td>
+                <td><strong>{input.skin_name}</strong>
+                  <span className="subtle">{input.owned ? 'Уже есть' : hasMarketPrices && input.market_url ? 'Steam Market' : 'Расчётный float'}</span>
+                </td>
+                <td><FloatValue value={input.float_value} /></td>
+                <td className="nowrap">{!input.owned && hasMarketPrices ? money(input.price_cents) : '—'}</td>
+                <td>{hasMarketPrices && input.market_url ? <div className="listing-links">
+                  <ExternalLink href={input.market_url}>Открыть</ExternalLink>
+                  {input.inspect_link && <ExternalLink href={input.inspect_link}>Проверить</ExternalLink>}
+                </div> : '—'}</td>
+              </tr>)}</tbody>
+            </table></div>
 
-    {plan && <section className="container results">
-      <div className="result-banner">
-        <span className={`status ${plan.status}`}>{plan.status === 'closest' ? 'ближайший вариант' : 'подходит'}</span>
-        <div><strong>{planSummary(plan.status, hasMarketPrices)}</strong>
-          <p>{allOwned ? 'Все десять предметов уже у вас.' : marketExplanation[plan.market_status]}</p>
-        </div>
-        <button className="secondary" onClick={openPlanInSimulator}>Открыть в симуляторе</button>
-      </div>
-      <div className="metric-grid">
-        <div className="metric"><span>Прогноз target float</span><strong><FloatValue value={plan.predicted_target_float} /></strong><small>{plan.target_wear.name}</small></div>
-        <div className="metric"><span>Шанс названия</span><strong>{plan.target_probability}</strong><small>не зависит от float</small></div>
-        <div className="metric"><span>Цена недостающих</span><strong>{allOwned ? money(0) : hasMarketPrices ? money(plan.total_price_cents) : '—'}</strong></div>
-      </div>
-
-      <div className="result-columns">
-      <div className="card result-card">
-        <div className="section-heading"><div><h2>Предметы для контракта</h2></div><span className="subtle">Допустимый результат: <FloatValue value={plan.acceptable_output_range[0]} /> — <FloatValue value={plan.acceptable_output_range[1]} /></span></div>
-        <div className="table-wrap"><table>
-          <thead><tr><th>№</th><th>Предмет</th><th>Float</th><th>Цена</th><th>Ссылка</th></tr></thead>
-          <tbody>{plan.selected_inputs.map(input => <tr key={`${input.slot}-${input.listing_id ?? 'owned'}`}>
-            <td><span className="slot">{input.slot}</span></td>
-            <td><strong>{input.skin_name}</strong></td>
-            <td><FloatValue value={input.float_value} /></td>
-            <td>{input.owned ? 'ваш предмет' : hasMarketPrices ? money(input.price_cents) : '—'}</td>
-            <td>{hasMarketPrices && input.market_url ? <><ExternalLink href={input.market_url}>Открыть ↗</ExternalLink>{input.inspect_link && <> · <ExternalLink href={input.inspect_link}>Проверить ↗</ExternalLink></>}</> : '—'}</td>
-          </tr>)}</tbody>
-        </table></div>
-      </div>
-      <div className="card result-card"><div className="section-heading"><div><h2>Возможные результаты</h2></div></div><OutcomeTable outcomes={plan.all_outcomes} /></div>
-      </div>
-    </section>}
-    </>}
-
-    {appMode === 'simulate' && <section className="container simulator card">
-      <div className="section-heading"><div><h2>Что у вас уже есть?</h2><p>Выберите 10 предметов и укажите их exact float. После заполнения последнего слота результаты появятся автоматически.</p></div>
-        <VariantField value={simulationVariant} stattrakAvailable={choices.stattrak.inputs.length > 0} onChange={changeSimulationVariant} />
-      </div>
-      <div className="simulation-rarity-note">
-        {simulationRarity ? <>Выбрана rarity: <strong>{rarityLabel[simulationRarity]}</strong>. Для остальных слотов доступны только предметы той же rarity — как в CS2.</> : 'Выберите первый предмет — он задаст rarity для всего контракта.'}
-        {!simulationRarity && hasOtherSimulationDraft && ' Предметы другого типа сохранены.'}
-      </div>
-      <div>
-        <div className="owned-list simulation-inputs">
-          {simulationInputs.map((input, index) => <div className="owned-row" key={index}>
-            <span className="slot">{index + 1}</span>
-            <select aria-label={`Предмет ${index + 1}`} value={input.skinId} onChange={event => updateSimulationInput(index, { skinId: event.target.value })}>
-              <option value="">Выберите предмет</option>
-              {filteredSimulationSkinChoices.map(skin => <option value={skin.id} key={skin.id}>{skin.name} · {skin.collection_name}</option>)}
-            </select>
-            <input aria-label={`Float предмета ${index + 1}`} inputMode="decimal" placeholder="Exact float" value={input.floatValue} onChange={event => updateSimulationInput(index, { floatValue: event.target.value })} />
-          </div>)}
-        </div>
-        <div className="simulation-status"><span>{simulationReady && !currentInventory ? 'Пересчитываю…' : `Заполнено: ${filledSlots} / 10`}</span>{simulationRarity && <button type="button" className="text-button" onClick={resetSimulation}>Начать другой контракт</button>}</div>
-      </div>
-      {!simulationReady && partialSimulation && <div className="simulation-output partial-output">
-        <div className="section-heading compact"><div><h3>Что уже может выпасть</h3><p>Показаны исходы из выбранных коллекций. Предмет из другой коллекции может добавить исходы. Указанные float уточняют диапазон.</p></div></div>
-        <div className="table-wrap"><table><thead><tr><th>Возможный результат</th><th>Шанс с текущими данными</th><th>Выбрано из коллекции</th><th>Возможный float</th></tr></thead><tbody>{partialSimulation.outcomes.map(outcome => <tr key={outcome.skin_id}><td><strong>{outcome.skin_name}</strong><span className="subtle">{outcome.collection_name}</span></td><td>{percentRange(outcome.probability_min, outcome.probability_max)}</td><td>{outcome.known_inputs_from_collection} / 10</td><td><FloatValue value={outcome.predicted_float_min} /> — <FloatValue value={outcome.predicted_float_max} /></td></tr>)}</tbody></table></div>
+            <details className="outcomes-disclosure">
+              <summary>Все исходы <span className="slot-count">{plan.all_outcomes.length}</span></summary>
+              <OutcomeTable outcomes={plan.all_outcomes} />
+            </details>
+          </>}
+        </section>
       </div>}
-      {simulationError && <p className="simulation-error" role="alert">{simulationError}</p>}
-      {simulation && <div className="simulation-output"><div className="average">Средний adjusted float: <FloatValue value={simulation.average_adjusted} /></div><OutcomeTable outcomes={simulation.outcomes} /></div>}
-    </section>}
 
-    <footer className="container footer">Floatcraft</footer>
-  </main>
+      {appMode === 'simulate' && <div className="workspace simulator">
+        <section className="panel simulator-inputs" aria-labelledby="simulator-heading">
+          <div className="section-heading">
+            <h1 id="simulator-heading">Симулятор</h1>
+            <VariantField value={simulationVariant} stattrakAvailable={choices.stattrak.inputs.length > 0} onChange={changeSimulationVariant} />
+          </div>
+          <div className="simulation-progress">
+            <div className="progress-label">
+              <span>Выбрано <strong>{selectedSlots}/10</strong></span>
+              <span>С float <strong>{filledSlots}/10</strong></span>
+            </div>
+            <progress value={filledSlots} max={10} aria-label="Слоты с указанным float" />
+          </div>
+          <p className="simulation-rarity-note">
+            {simulationRarity ? <>Редкость предметов <strong>{rarityLabel[simulationRarity]}</strong></> : 'Первый предмет задаёт редкость контракта.'}
+            {!simulationRarity && hasOtherSimulationDraft && ' Предметы другого типа сохранены.'}
+          </p>
+
+          <div className="owned-list">
+            {simulationInputs.map((input, index) => <div className="simulation-row" key={index}>
+              <span className={input.skinId && hasFiniteFloat(input.floatValue) ? 'slot filled' : 'slot'}>{index + 1}</span>
+              <select aria-label={`Предмет ${index + 1}`} value={input.skinId}
+                onChange={event => updateSimulationInput(index, { skinId: event.target.value })}>
+                <option value="">Выберите предмет</option>
+                {filteredSimulationSkinChoices.map(skin => <option value={skin.id} key={skin.id}>{skin.name} · {skin.collection_name}</option>)}
+              </select>
+              <input aria-label={`Float предмета ${index + 1}`} aria-invalid={invalidSlot === index}
+                aria-describedby={invalidSlot === index ? 'simulation-error' : undefined} inputMode="decimal"
+                placeholder="Float" value={input.floatValue} onChange={event => updateSimulationInput(index, { floatValue: event.target.value })} />
+            </div>)}
+          </div>
+          {simulationInputs.some(input => input.skinId || input.floatValue) &&
+            <button type="button" className="text-button reset" onClick={resetSimulation}>Начать другой контракт</button>}
+        </section>
+
+        <section className="panel result-panel simulation-results" aria-labelledby="simulation-results">
+          <div className="section-heading">
+            <h2 id="simulation-results">Прогноз контракта</h2>
+            {simulation && <span className="result-status exact">Точный расчёт</span>}
+            {partialSimulation && <span className="result-status preview">Предварительно</span>}
+          </div>
+          {simulationError && <p id="simulation-error" className="inline-error" role="alert">{simulationError}</p>}
+          {!simulationRarity && <div className="empty-state"><p>Выберите хотя бы один предмет, чтобы увидеть возможные исходы.</p></div>}
+          {simulationRarity && !currentInventory && !simulationError &&
+            <div className="empty-state" role="status"><span className="orbit" aria-hidden="true" />Пересчитываем прогноз…</div>}
+          {!simulationReady && partialSimulation && <>
+            <h3>Что уже может выпасть</h3>
+            <p className="subtle preview-note">Диапазоны учитывают выбранные коллекции и введённые float. Новые коллекции могут добавить исходы.</p>
+            <div className="table-wrap"><table>
+              <thead><tr><th>Исход</th><th>Шанс</th><th>Возможный float</th></tr></thead>
+              <tbody>{partialSimulation.outcomes.map(outcome => <tr key={outcome.skin_id}>
+                <td><strong>{outcome.skin_name}</strong><span className="subtle">{outcome.collection_name} · {outcome.known_inputs_from_collection}/10</span></td>
+                <td>{percentRange(outcome.probability_min, outcome.probability_max)}</td>
+                <td><FloatValue value={outcome.predicted_float_min} /> – <FloatValue value={outcome.predicted_float_max} /></td>
+              </tr>)}</tbody>
+            </table></div>
+          </>}
+          {simulation && <>
+            <p className="average">Средний нормализованный float: <FloatValue value={simulation.average_adjusted} /></p>
+            <OutcomeTable outcomes={simulation.outcomes} />
+          </>}
+        </section>
+      </div>}
+    </main>
+  </>
 }
